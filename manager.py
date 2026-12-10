@@ -87,7 +87,7 @@ def _binary_backup_matches(path, bak):
         if arch != current_arch or os.path.getsize(path) != os.path.getsize(bak):
             return False
         with mapped(bak) as saved, mapped(path) as current:
-            for gate in (CLI_GATE, MANAGER_GATE):
+            for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE):
                 try:
                     state, off, g, saved_match = gate.resolve_match(saved, ranges, arch)
                 except SignatureNotFound:
@@ -122,12 +122,12 @@ def make_backup(path, binary=False):
     bak = path + BAK
     if os.path.exists(bak):
         if _files_equal(path, bak):
-            if not binary or not any(gate_status(bak, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE)):
+            if not binary or not any(gate_status(bak, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE)):
                 return bak
             raise OSError("backup already contains a binary patch; restore a pristine original before applying another target")
         if binary and _binary_backup_matches(path, bak):
             return bak
-    if binary and any(gate_status(path, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE)):
+    if binary and any(gate_status(path, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE)):
         raise OSError("cannot verify a pristine backup for the existing binary patch; restore the original before applying another target")
     if os.path.exists(bak):
         info(f"backup is stale (app updated) — refreshing {os.path.basename(path)}{BAK}")
@@ -681,20 +681,27 @@ def _manager_x64_context(data, match, start, end):
     # the same destination; the token attachment must follow the gate.
     # Both constraints identify PersonalAuthValidator.Validate among the
     # many similar byte comparisons in the Go backend.
+    raw = match.group(0)
+    rex = raw[0] == 0x41
     pos = match.start()
-    if pos < start + 5 or data[pos - 5:pos - 1] != b"\x48\x85\xdb\x75":
+    prefixed = pos >= 5 and data[pos - 5:pos - 1] == b"\x48\x85\xdb\x75"
+    if pos and not prefixed:
         return False
-    error_target = pos + int.from_bytes(data[pos - 1:pos], "little", signed=True)
-    if not pos + 15 <= error_target < len(data):
+    opcode = raw[1] if rex else raw[0]
+    je = pos + (5 if rex else 4)
+    if je + 2 > len(data):
         return False
-    opcode = data[pos:pos + 1]
-    if opcode == b"\x80":
-        auth_target = pos + 6 + int.from_bytes(data[pos + 5:pos + 6], "little", signed=True)
-        if error_target != auth_target:
-            return False
-    elif opcode != b"\xc6":
+    if opcode == 0x80:
+        error_target = pos + int.from_bytes(data[pos - 1:pos], "little", signed=True) if prefixed else None
+        if prefixed:
+            if not pos + 15 <= error_target < len(data):
+                return False
+            auth_target = je + 2 + int.from_bytes(data[je + 1:je + 2], "little", signed=True)
+            if error_target != auth_target:
+                return False
+    elif opcode != 0xC6:
         return False
-    tail = data[pos + 6:pos + 24]
+    tail = data[je + 2:je + 20]
     for i in range(len(tail) - 8):
         if (tail[i:i + 4] == b"\x48\x8b\x54\x24" and
                 tail[i + 5:i + 8] in (b"\x48\x89\x50", b"\x48\x89\x90")):
@@ -703,22 +710,28 @@ def _manager_x64_context(data, match, start, end):
 
 
 def _manager_x64_fix(match):
-    # mov byte ptr [rax+<auth offset>], 1 ; nop ; nop
-    return bytes((0xC6, 0x40, match.group(0)[2], 0x01, 0x90, 0x90))
+    # mov byte ptr [<reg>+<auth offset>], 1 ; nop*s — the je that follows keeps
+    # testing the earlier register test instead of the auth field.
+    raw = match.group(0)
+    if raw[0] == 0x41:
+        reg = raw[2] & 7
+        return bytes((0x41, 0xC6, 0x40 | reg, raw[3], 0x01, 0x90, 0x90))
+    reg = raw[1] & 7
+    return bytes((0xC6, 0x40 | reg, raw[2], 0x01, 0x90, 0x90))
 
 
-# Manager 2.38.0 Windows x64: force hasValidAuth and attach the token.
-# cmp byte[rax+<auth offset>],0 ; je ; mov rdx,[rsp+<disp>] ; mov [rax+<field>],rdx
-# The auth field, stack displacement, and token field vary between builds;
+# Manager 2.38.0 / Extension 1.14.0 Windows x64: force hasValidAuth and attach the token.
+# cmp byte[<reg>+<auth offset>],0 ; je ; mov rdx,[rsp+<disp>] ; mov [rax+<field>],rdx
+# The register, auth field, stack displacement, and token field vary between builds;
 # the context checks the shared failure branch and the token attachment,
-# and the replacement preserves the matched auth field offset.
-MANAGER_GATE_X64 = Gate(rb"\x80\x78.\x00\x74.",
-                        rb"\xc6\x40.\x01\x90\x90",
+# and the replacement preserves the matched register and auth field offset.
+MANAGER_GATE_X64 = Gate(rb"(?:\x41)?\x80[\x78-\x7f].\x00\x74.",
+                        rb"(?:\x41)?\xc6[\x40-\x4f].\x01\x90\x90",
                         b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true",
                         arch="x64", accept=_manager_x64_context,
                         fix_fn=_manager_x64_fix)
 
-# Manager 2.19.1 Linux arm64: verified against the archive's language_server.
+# Manager 2.38.0 Windows arm64: verified against the installer's language_server.exe.
 # Force hasValidAuth and remove the token-attachment branch.
 #   ldrb w3,[x0,#8] ; tbz w3,#0,skip  ->  mov w3,#1 ; strb w3,[x0,#8]
 # Keep the current ldp x3,x4,[sp,#0x80] ; stp x3,x4,[x0,#0x60] context.
@@ -732,15 +745,9 @@ MANAGER_GATE_ARM64 = Gate(rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].
 
 MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
 
-# Extension 1.7.0 uses agy 1.3.0 --hub: its verified Windows x64 validator
-# has the same cmp/je and token-attachment instructions as Manager 2.19.1.
+# Extension reuses the verified Manager x64 gate.
 # ARM64 extension builds require their own verification before enabling them.
-# cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x70] ; mov [rax+0x60],rdx
-# Replace the check with a forced true flag and fall through.
-EXTENSION_GATE_X64 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
-                          rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
-                          b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true", arch="x64")
-EXTENSION_GATE = MultiGate(EXTENSION_GATE_X64, desc="hub hasValidAuth=true")
+EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, desc="hub hasValidAuth=true")
 
 def extension_default_paths():
     return _dedup_newest([os.path.join(os.path.expanduser("~"), ".gemini", "bin", _bin("agy"))])
