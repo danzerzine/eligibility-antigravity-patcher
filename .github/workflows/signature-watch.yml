@@ -8,6 +8,10 @@ on:
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
+    inputs:
+      extra_args:
+        description: "Extra arguments for tools/check_signatures.py"
+        default: ""
 
 permissions:
   contents: read
@@ -51,7 +55,7 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
-          python3 tools/check_signatures.py --quiet $(cat binaries.txt) | tee result.txt
+          python3 tools/check_signatures.py --quiet ${{ inputs.extra_args }} $(cat binaries.txt) | tee result.txt
 
       - name: Report
         env:
