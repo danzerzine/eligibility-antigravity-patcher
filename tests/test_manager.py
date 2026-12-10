@@ -121,6 +121,76 @@ def _mac_app(tmp, electron=False):
     return app, main, signature, language_server, main_js
 
 
+def _go_pcln(names, entries):
+    """Build a minimal Go function table with one record per entry."""
+    blob = bytearray(72)
+    blob[:6] = b"\xf1\xff\xff\xff\x00\x00"
+    blob[6], blob[7] = 4, 8
+    struct.pack_into("<QQ", blob, 8, len(entries), 1)
+    name_offsets, body = [], b""
+    for name in names:
+        name_offsets.append(len(body))
+        body += name + b"\0"
+    base = len(entries) * 8
+    table, records = bytearray(), bytearray()
+    for index, entry in enumerate(entries):
+        record = base + index * 12
+        table += struct.pack("<II", entry, record)
+        records += struct.pack("<Ii", entry, name_offsets[index % len(name_offsets)]) + b"\0" * 4
+    struct.pack_into("<QQQQQ", blob, 32, 72, 72 + len(body), 72 + len(body),
+                     72 + len(body), 72 + len(body))
+    return bytes(blob) + body + bytes(table) + bytes(records)
+
+
+def _go_image(kind, code, size):
+    """Wrap code in a minimal executable whose text section matches `size`."""
+    if kind == "arm64-elf":
+        image = bytearray(_minimal_elf(machine=0xB7))
+        struct.pack_into("<Q", image, 96, size)
+        image[0x100:0x100 + len(code)] = code
+        return bytes(image)
+    if kind == "pe":
+        image = bytearray(_minimal_pe(code=code))
+        struct.pack_into("<I", image, 0x98 + 16, size)
+        return bytes(image)
+    image = bytearray(_minimal_macho(cputype=0x0100000C))
+    struct.pack_into("<Q", image, 0x68 + 40, size)
+    image[0x200:0x200 + len(code)] = code
+    return bytes(image)
+
+
+def _go_arm64_code(anchor=b"\x02\x20\x40\x39\x42\x0c\x00\x37"):
+    code = bytearray(0x60)
+    code[0x10:0x18] = anchor
+    struct.pack_into("<I", code, 0x20, 0x94000004)  # bl 0x30
+    return bytes(code)
+
+
+def _go_x64_code(anchor=b"\x80\x79\x08\x00\x0f\x85\x12\x00\x00\x00"):
+    code = bytearray(0x60)
+    code[0x07:0x0A] = b"\x48\x85\xc9"
+    code[0x0A:0x0C] = b"\x0f\x84"
+    struct.pack_into("<i", code, 0x0C, 0x1C)   # je -> 0x2c
+    code[0x10:0x1A] = anchor                   # jne -> 0x2c
+    code[0x20] = 0xE8
+    struct.pack_into("<i", code, 0x21, 0x0B)   # call 0x30
+    code[0x1A:0x20] = b"\x90" * 6
+    return bytes(code)
+
+
+def _go_binary(kind, anchor=None, names=None):
+    arm = kind != "pe"
+    code = _go_arm64_code() if arm else _go_x64_code()
+    if anchor is not None:
+        if arm:
+            code = bytearray(code); code[0x10:0x18] = anchor; code = bytes(code)
+        else:
+            code = bytearray(code); code[0x10:0x1A] = anchor; code = bytes(code)
+    pcln = _go_pcln(names or [b"google3/x/backend.IneligibilityFromResult",
+                              b"google3/x/backend.Other"], [0x30, 0x40])
+    return _go_image(kind, code + pcln, len(code) + len(pcln))
+
+
 class GateStateTests(unittest.TestCase):
     def setUp(self):
         self.gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
@@ -247,6 +317,43 @@ class GateStateTests(unittest.TestCase):
             with self.subTest(target=gate.desc), self.assertRaises(manager.SignatureNotFound):
                 gate.resolve(bytes.fromhex(hex_source), arch="arm64")
 
+
+class SymbolGateTests(unittest.TestCase):
+    cases = (("arm64-elf", "arm64"), ("pe", "x64"), ("arm64-macho", "arm64"))
+
+    def test_symbol_gate_patches_rebuilt_layouts(self):
+        for kind, arch in self.cases:
+            with self.subTest(format=kind):
+                image = _go_binary(kind)
+                with self.assertRaises(manager.SignatureNotFound):
+                    manager.CLI_GATE_BYTES.resolve(image, arch=arch)
+                state, offset, gate, match = manager.CLI_GATE.resolve_match(image, arch=arch)
+                self.assertEqual((state, gate.arch), ("unpatched", arch))
+                self.assertIsInstance(gate, manager.GoGate)
+                writes = gate.writes(match, offset)
+                self.assertEqual(len(writes), 1)
+                patched = bytearray(image)
+                for write_off, fix in writes:
+                    patched[write_off:write_off + len(fix)] = fix
+                self.assertEqual(manager.CLI_GATE.resolve(bytes(patched), arch=arch),
+                                 ("patched", offset, gate))
+
+    def test_symbol_gate_requires_the_symbol(self):
+        image = _go_binary("arm64-elf", names=[b"google3/x/backend.Other"])
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.GO_CLI_GATE_ARM64.resolve(image, arch="arm64")
+
+    def test_symbol_gate_reports_ambiguous_structure(self):
+        anchor = b"\x02\x20\x40\x39\x42\x0c\x00\x37"
+        code = bytearray(0x60)
+        code[0x08:0x10] = anchor
+        code[0x10:0x18] = b"\x02\x20\x40\x39\x42\x0c\x00\x37"
+        struct.pack_into("<I", code, 0x20, 0x94000004)
+        pcln = _go_pcln([b"google3/x/backend.IneligibilityFromResult"],
+                        [0x30, 0x40])
+        image = _go_image("arm64-elf", bytes(code) + pcln, len(code) + len(pcln))
+        with self.assertRaises(manager.SignatureAmbiguous):
+            manager.GO_CLI_GATE_ARM64.resolve(image, arch="arm64")
 
 
 class ExecutableRangeTests(unittest.TestCase):

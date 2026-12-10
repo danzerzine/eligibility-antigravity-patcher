@@ -640,14 +640,21 @@ def due_targets(manager, paths, status, state, settle=45, now=None):
 
 def gates_fingerprint(manager):
     digest = hashlib.sha256()
-    for name in ("CLI_GATE", "MANAGER_GATE", "EXTENSION_GATE"):
-        gate = getattr(manager, name, None)
-        gates = getattr(gate, "gates", [gate] if gate is not None else [])
-        for item in gates:
+    def walk(gate):
+        for item in getattr(gate, "gates", [gate]):
+            if getattr(item, "gates", None):
+                walk(item)
+                continue
             for attribute in ("sig", "patched"):
                 pattern = getattr(getattr(item, attribute, None), "pattern", b"")
                 digest.update(pattern if isinstance(pattern, bytes) else str(pattern).encode())
-            digest.update(getattr(item, "fix", b""))
+            digest.update(getattr(item, "func", b"") or b"")
+            fix = getattr(item, "fix", b"")
+            digest.update(fix if isinstance(fix, bytes) else b"")
+    for name in ("CLI_GATE", "MANAGER_GATE", "EXTENSION_GATE"):
+        gate = getattr(manager, name, None)
+        if gate is not None:
+            walk(gate)
     return digest.hexdigest()[:16]
 
 

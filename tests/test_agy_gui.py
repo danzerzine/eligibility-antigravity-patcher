@@ -194,7 +194,8 @@ class ManagerModuleTests(unittest.TestCase):
             writable = Path(tmp) / "data"
             writable.mkdir()
             payload = (Path(__file__).parent.parent / "manager.py").read_bytes()
-            payload = payload.replace(b"MANAGER_VERSION = 2", b"MANAGER_VERSION = 1", 1)
+            payload = agy_gui.re.sub(
+                rb"MANAGER_VERSION = \d+", b"MANAGER_VERSION = 1", payload, count=1)
             with mock.patch.object(agy_gui.sys, "frozen", True, create=True), \
                     mock.patch.object(agy_gui, "data_dir", return_value=writable), \
                     mock.patch.object(agy_gui, "http_get", return_value=payload), \

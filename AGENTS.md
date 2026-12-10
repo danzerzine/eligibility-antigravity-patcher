@@ -63,6 +63,18 @@ EXAMPLE_GATE = Gate(
 
 Do not rewrite the example above as separately named prefix, branch, or tail variables.
 
+## Symbol-located gates
+
+- `GoGate` locates the CLI eligibility gate through the Go function table
+  (`backend.IneligibilityFromResult`) instead of surrounding bytes. The
+  architecture-specific structure regexes stay inline in the `GoGate`
+  declaration; only the locator is symbolic.
+- Keep the exact byte gates first through `FallbackGate`. A missing or
+  ambiguous symbol must surface as `SignatureNotFound`/`SignatureAmbiguous`
+  so the byte gate can still match and no file is touched.
+- A symbol gate patches every call site it finds, so keep the rule that the
+  function name and the structure before each call must each be unique.
+
 ## Testing new application builds
 
 - Never patch a user-supplied archive or disk image directly.

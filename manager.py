@@ -14,7 +14,7 @@ BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
 TARGETS = ("cli", "manager", "ide", "extension")
-MANAGER_VERSION = 2
+MANAGER_VERSION = 3
 
 # Utilities
 def _say(tag, msg): print(f"  [{tag}] {msg}")
@@ -99,7 +99,7 @@ def _binary_backup_matches(path, bak):
                 if current_off != off or current_gate is not g:
                     return False
                 if current_state == "patched":
-                    replacements.append((off, g.patch_bytes(saved_match)))
+                    replacements.extend(g.writes(saved_match, off))
         if not replacements:
             return False
         pos = 0
@@ -457,6 +457,271 @@ def _posix_find(rel, *launchers):
     return _dedup_newest(hits)
 
 # Binary gates; re.S lets wildcards match every displacement byte.
+# Optional Go symbol locator
+# The CLI gate sits right before a call to backend.IneligibilityFromResult. The
+# surrounding bytes drift between builds, so the gate is found through the Go
+# function table: locate the function by name, take its call sites, and require
+# the check-structure immediately before a call.
+
+_PCLN_MAGIC = b"\xf1\xff\xff\xff\x00\x00"
+_GO_CALL_WINDOW = 64
+
+def _text_window(data):
+    """Return (virtual address, file offset, size) of the code section."""
+    if data[:2] == b"MZ":
+        pe = struct.unpack_from("<I", data, 0x3c)[0]
+        coff = pe + 4
+        section_count = struct.unpack_from("<H", data, coff + 2)[0]
+        optional_size = struct.unpack_from("<H", data, coff + 16)[0]
+        optional = coff + 20
+        magic = struct.unpack_from("<H", data, optional)[0]
+        if magic == 0x20b:
+            image = struct.unpack_from("<Q", data, optional + 24)[0]
+        elif magic == 0x10b:
+            image = struct.unpack_from("<I", data, optional + 28)[0]
+        else:
+            image = 0x400000
+        table = optional + optional_size
+        for i in range(section_count):
+            section = table + i * 40
+            if data[section:section + 6] == b".text\0":
+                rva, raw_size, raw_offset = struct.unpack_from("<III", data, section + 12)
+                if raw_size:
+                    return image + rva, raw_offset, raw_size
+        raise ValueError("no .text section")
+    if data[:4] == b"\x7fELF":
+        elf_class, order = data[4], data[5]
+        endian = "<" if order == 1 else ">" if order == 2 else None
+        if endian is None:
+            raise ValueError("unknown ELF byte order")
+        if elf_class == 2:
+            shoff = struct.unpack_from(endian + "Q", data, 0x28)[0]
+            shentsize, shnum, shstr = struct.unpack_from(endian + "HHH", data, 0x3a)
+            fmt = endian + "QQQ"
+        elif elf_class == 1:
+            shoff = struct.unpack_from(endian + "I", data, 0x20)[0]
+            shentsize, shnum, shstr = struct.unpack_from(endian + "HHH", data, 0x2e)
+            fmt = endian + "III"
+        else:
+            raise ValueError("unknown ELF class")
+        if shoff and shentsize and shstr < shnum:
+            window = _elf_section_text(data, endian, elf_class, shoff, shentsize, shnum, shstr)
+            if window:
+                return window
+        return _elf_segment_text(data, endian, elf_class)
+    endian = "<" if data[:4] == b"\xcf\xfa\xed\xfe" else ">"
+    if data[:4] not in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
+        raise ValueError("unsupported Mach-O header")
+    count = struct.unpack_from(endian + "I", data, 16)[0]
+    pos = 32
+    for _ in range(count):
+        command, size = struct.unpack_from(endian + "II", data, pos)
+        if size < 8:
+            raise ValueError("invalid Mach-O load command")
+        if command == 0x19:
+            sections = struct.unpack_from(endian + "I", data, pos + 64)[0]
+            section_pos = pos + 72
+            for _ in range(sections):
+                if data[section_pos:section_pos + 6] == b"__text":
+                    addr = struct.unpack_from(endian + "Q", data, section_pos + 32)[0]
+                    raw_size = struct.unpack_from(endian + "Q", data, section_pos + 40)[0]
+                    raw_offset = struct.unpack_from(endian + "I", data, section_pos + 48)[0]
+                    return addr, raw_offset, raw_size
+                section_pos += 80
+        pos += size
+    raise ValueError("no __text section")
+
+def _elf_section_text(data, endian, elf_class, shoff, shentsize, shnum, shstr):
+    fmt = endian + ("QQQ" if elf_class == 2 else "III")
+    string_header = shoff + shstr * shentsize
+    strings_off, strings_size = struct.unpack_from(endian + "QQ", data, string_header + 0x18)
+    strings = data[strings_off:strings_off + strings_size]
+    for i in range(shnum):
+        section = shoff + i * shentsize
+        name_off = struct.unpack_from(endian + "I", data, section)[0]
+        if strings[name_off:strings.find(b"\0", name_off)] == b".text":
+            addr, offset, size = struct.unpack_from(fmt, data, section + 0x10)
+            return addr, offset, size
+    return None
+
+def _elf_segment_text(data, endian, elf_class):
+    if elf_class == 2:
+        phoff = struct.unpack_from(endian + "Q", data, 32)[0]
+        phentsize, phnum = struct.unpack_from(endian + "HH", data, 54)
+        offsets = (8, 16, 32)
+        int_fmt, addr_fmt = "I", "Q"
+    else:
+        phoff = struct.unpack_from(endian + "I", data, 28)[0]
+        phentsize, phnum = struct.unpack_from(endian + "HH", data, 42)
+        offsets = (4, 8, 16)
+        int_fmt, addr_fmt = "I", "I"
+    for i in range(phnum):
+        entry = phoff + i * phentsize
+        p_type = struct.unpack_from(endian + "I", data, entry)[0]
+        p_flags = struct.unpack_from(endian + "I", data, entry + 4)[0]
+        if p_type != 1 or not p_flags & 1:
+            continue
+        offset = struct.unpack_from(endian + int_fmt, data, entry + offsets[0])[0]
+        vaddr = struct.unpack_from(endian + addr_fmt, data, entry + offsets[1])[0]
+        size = struct.unpack_from(endian + int_fmt, data, entry + offsets[2])[0]
+        if size:
+            return vaddr, offset, size
+    raise ValueError("no executable segment")
+
+def _pclntab(data):
+    """Return (function table, name table, nfunc) offsets for a Go binary."""
+    best = None
+    pos = 0
+    while True:
+        pos = data.find(_PCLN_MAGIC, pos)
+        if pos < 0:
+            break
+        try:
+            ptr_size, nfunc = data[pos + 7], struct.unpack_from("<Q", data, pos + 8)[0]
+            (text_start, name_off, cu_off, file_off, pctab_off,
+             pcln_off) = struct.unpack_from("<QQQQQQ", data, pos + 24)
+            if ptr_size != 8 or not 0 < nfunc < 3000000 or not 72 <= name_off < cu_off:
+                raise ValueError("implausible header")
+            table = pos + pcln_off
+            if table + nfunc * 8 > len(data):
+                raise ValueError("truncated function table")
+            names = pos + name_off
+            if pos + cu_off > len(data) or pos + pctab_off > len(data):
+                raise ValueError("truncated tables")
+            best = (pos, table, names, nfunc, pos + cu_off)
+        except (struct.error, ValueError):
+            pass
+        pos += 1
+    return best
+
+def _go_function_range(data, suffix):
+    """Return code offsets of the named Go function and the next function."""
+    table_info = _pclntab(data)
+    addr, text_off, text_size = _text_window(data)
+    if table_info is None:
+        raise SignatureNotFound("Go function table not found")
+    base, table, names, nfunc, names_end = table_info
+    entries, matches = [], []
+    for index in range(nfunc):
+        entry, record = struct.unpack_from("<II", data, table + index * 8)
+        entries.append(entry)
+        name_at = struct.unpack_from("<i", data, table + record + 4)[0]
+        if name_at < 0:
+            continue
+        start = names + name_at
+        if not names <= start < names_end:
+            continue
+        end = data.find(b"\0", start, names_end)
+        if end > start and data[start:end].endswith(suffix):
+            matches.append(entry)
+    if len(matches) != 1:
+        raise (SignatureAmbiguous if matches else SignatureNotFound)(
+            "Go symbol is ambiguous" if matches else "Go symbol not found")
+    entry = matches[0]
+    later = [candidate for candidate in entries if candidate > entry]
+    next_entry = min(later) if later else text_size
+    if entry >= text_size:
+        raise SignatureNotFound("Go symbol outside the code section")
+    return text_off, entry, next_entry
+
+def _go_call_sites(data, text_off, text_size, start, end, arch):
+    """Return file offsets of calls or tail jumps into the [start, end) range."""
+    sites = []
+    if arch == "arm64":
+        for index in range(0, text_size - 3, 4):
+            word = struct.unpack_from("<I", data, text_off + index)[0]
+            if word & 0xFC000000 not in (0x94000000, 0x14000000):
+                continue
+            imm = word & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            if start <= index + (imm << 2) < end:
+                sites.append(text_off + index)
+    else:
+        for index in range(0, text_size - 5):
+            opcode = data[text_off + index]
+            if opcode not in (0xE8, 0xE9):
+                continue
+            rel = struct.unpack_from("<i", data, text_off + index + 1)[0]
+            if start <= index + 5 + rel < end:
+                sites.append(text_off + index)
+    return sites
+
+class GoMatch:
+    """Unpatched gate sites behind one Go function."""
+    def __init__(self, sites):
+        self.sites = sites
+    def start(self, offset=0):
+        return self.sites[0][0] + offset
+
+class GoGate:
+    """Locate a gate by Go symbol name and the structure before its calls."""
+    def __init__(self, func, anchor, patched, fix_fn, desc="", arch=None, verify=None):
+        self.func = func
+        self.anchor, self.patched = re.compile(anchor, re.S), re.compile(patched, re.S)
+        self.sig = self.anchor
+        self.fix_fn, self.fix = fix_fn, b""
+        self.desc, self.arch, self.verify = desc, arch, verify
+    def _sites(self, data):
+        try:
+            text_off, start, end = _go_function_range(data, self.func)
+            text = _text_window(data)
+        except (ValueError, struct.error):
+            raise SignatureNotFound("no usable Go image") from None
+        found = {}
+        for call in _go_call_sites(data, text_off, text[2], start, end, self.arch):
+            low = max(text[1], call - _GO_CALL_WINDOW)
+            kinds = {}
+            for kind, pattern in (("unpatched", self.anchor), ("patched", self.patched)):
+                hits = [m for m in pattern.finditer(data, low, call)
+                        if (self.verify is None or self.verify(data, m))
+                        and not (text_off + start <= m.start() < text_off + end)]
+                if len(hits) > 1:
+                    raise SignatureAmbiguous("gate structure is ambiguous")
+                if hits:
+                    kinds[kind] = hits[0]
+            if len(kinds) > 1:
+                raise SignatureAmbiguous("gate structure is both patched and unpatched")
+            for kind, match in kinds.items():
+                found[match.start()] = (kind, match)
+        if not found:
+            raise SignatureNotFound("eligibility gate not found next to the Go call")
+        return [(offset, kind, match) for offset, (kind, match) in sorted(found.items())]
+    def find_match(self, data, ranges=None):
+        sites = self._sites(data)
+        unpatched = [site for site in sites if site[1] == "unpatched"]
+        state = "unpatched" if unpatched else "patched"
+        offset = (unpatched or sites)[0][0]
+        return state, offset, GoMatch(sites)
+    def resolve_match(self, data, ranges=None, arch=None):
+        state, offset, match = self.find_match(data, ranges)
+        return state, offset, self, match
+    def resolve(self, data, ranges=None, arch=None):
+        state, offset, _ = self.find_match(data, ranges)
+        return state, offset, self
+    def patch_bytes(self, match):
+        return self.fix_fn(match.sites[0][2])
+    def writes(self, match, offset):
+        return tuple((site[0], self.fix_fn(site[2])) for site in match.sites
+                     if site[1] == "unpatched")
+
+class FallbackGate:
+    """Resolve through gates in priority order; the first match wins."""
+    def __init__(self, *gates, desc=""):
+        self.gates, self.desc = gates, desc
+    def resolve_match(self, data, ranges=None, arch=None):
+        for gate in self.gates:
+            try:
+                return gate.resolve_match(data, ranges, arch)
+            except SignatureNotFound:
+                continue
+        raise SignatureNotFound("no gate signature matched (unsupported version?)")
+    def resolve(self, data, ranges=None, arch=None):
+        kind, offset, gate, _ = self.resolve_match(data, ranges, arch)
+        return kind, offset, gate
+
+
+
 class SignatureNotFound(LookupError):
     pass
 
@@ -502,6 +767,8 @@ class Gate:
         return kind, off
     def patch_bytes(self, match):
         return self.fix_fn(match) if self.fix_fn is not None else self.fix
+    def writes(self, match, offset):
+        return ((offset, self.patch_bytes(match)),)
     def resolve_match(self, data, ranges=None, arch=None):
         kind, off, match = self.find_match(data, ranges)
         return kind, off, self, match
@@ -584,13 +851,14 @@ def _gate_write(path, gate, off, g, before, app):
                 with _scan_data(f) as data:
                     current_kind, current_off, current_gate, current_match = gate.resolve_match(
                         data, ranges, arch)
-                    fix = g.patch_bytes(current_match)
                 if current_kind != "unpatched" or current_off != off or current_gate is not g:
                     raise OSError("target changed before patch write")
-                f.seek(off)
                 if writable == path:
                     write_started = True
-                f.write(fix); f.flush(); os.fsync(f.fileno())
+                for write_off, write_fix in current_gate.writes(current_match, current_off):
+                    f.seek(write_off)
+                    f.write(write_fix)
+                f.flush(); os.fsync(f.fileno())
             if writable != path:
                 with mapped(writable) as data:
                     if gate.resolve(data, ranges, arch) != ("patched", off, g):
@@ -655,7 +923,72 @@ CLI_GATE_ARM64 = Gate(
     b"\x22\x00\x80\x52", desc="eligibility screen off (arm64)",
     arch="arm64", accept=_cli_arm64_context)
 
-CLI_GATE = MultiGate(CLI_GATE_X64, CLI_GATE_ARM64, desc="eligibility screen off")
+CLI_GATE_BYTES = MultiGate(CLI_GATE_X64, CLI_GATE_ARM64, desc="eligibility screen off")
+
+# Symbol-located CLI gate for builds whose surrounding bytes moved. The caller
+# rejects nil and ineligible results before formatting the error:
+#   arm64: ldrb wT,[x0,#8] ; tbnz wT,#0,eligible
+#   x64:   test r,r ; je ; cmp byte ptr [r+8],0 ; jne eligible
+# mov wT,#1 / test r,r + nop force the eligible branch. Locating through the Go
+# function table keeps working when registers, spill slots, or call
+# displacements change; only the call-adjacent structure has to stay.
+def _go_cli_arm64_register(data, match):
+    first = match.group("l")[0]
+    if "t" not in match.groupdict():
+        follow = data[match.end():match.end() + 4]
+        return (len(follow) == 4 and follow[3] == 0x37 and follow[2] < 8 and
+                (follow[0] & 0x1f) == (first & 0x1f))
+    return (first & 0x1f) == (match.group("t")[0] & 0x1f)
+
+def _go_cli_x64_fix(match):
+    raw = match.group(0)
+    if raw[0] == 0x41:
+        reg = raw[2] & 7
+        return bytes((0x4D, 0x85, 0xC0 | (reg << 3) | reg, 0x90, 0x90))
+    reg = raw[1] & 7
+    return bytes((0x48, 0x85, 0xC0 | (reg << 3) | reg, 0x90))
+
+def _go_cli_x64_context(data, match):
+    raw = match.group(0)
+    patched = raw[1 if raw[0] == 0x41 else 0] == 0x85
+    prefixed = raw[0] in (0x41, 0x48, 0x4D)
+    reg = (raw[2] if prefixed else raw[1]) & 7
+    pos = match.start()
+    if pos < 9:
+        return False
+    pre = data[pos - 9:pos]
+    if pre[:2] != b"\x48\x85" or (pre[2] & 7) != reg or pre[3:5] != b"\x0f\x84":
+        return False
+    je = pos + int.from_bytes(pre[5:9], "little", signed=True)
+    end = match.end()
+    if patched:
+        if data[end:end + 2] != b"\x0f\x85" or end + 6 > len(data):
+            return False
+        jne = end + 6 + int.from_bytes(data[end + 2:end + 6], "little", signed=True)
+    else:
+        jne = end + int.from_bytes(raw[-4:], "little", signed=True)
+    return je == jne
+
+GO_CLI_GATE_ARM64 = GoGate(
+    b".IneligibilityFromResult",
+    rb"(?P<l>[\x00-\x1f])\x20\x40\x39(?P<t>[\x00-\xff])[\x00-\xff][\x00-\x07]\x37",
+    rb"(?P<l>[\x20-\x3f])\x00\x80\x52",
+    lambda match: bytes((0x20 | (match.group("l")[0] & 0x1f), 0x00, 0x80, 0x52)),
+    desc="eligibility screen off (arm64, symbol)", arch="arm64",
+    verify=_go_cli_arm64_register)
+
+GO_CLI_GATE_X64 = GoGate(
+    b".IneligibilityFromResult",
+    rb"(?:\x41)?\x80[\x78-\x7f].\x00\x0f\x85....",
+    rb"(?:\x4d\x85[\xc0-\xff]\x90\x90|\x48\x85[\xc0-\xff]\x90)\x0f\x85....",
+    _go_cli_x64_fix, desc="eligibility screen off (x64, symbol)", arch="x64",
+    verify=_go_cli_x64_context)
+
+GO_CLI_GATE = MultiGate(GO_CLI_GATE_X64, GO_CLI_GATE_ARM64, desc="eligibility screen off (symbol)")
+
+# Exact bytes stay first for already verified builds; the symbol locator covers
+# rebuilt ones. Both keep the unique-match rule and fail closed together.
+CLI_GATE = FallbackGate(CLI_GATE_BYTES, GO_CLI_GATE, desc="eligibility screen off")
 
 
 def cli_default_paths():
