@@ -186,14 +186,38 @@ class GateStateTests(unittest.TestCase):
             manager.CLI_GATE.resolve(wrong_outer_register, arch="arm64")
 
     def test_current_manager_x64_signature_and_patch(self):
-        # Installed Windows PE x64 backup, file offset 0x29890ca, SHA256
-        # d569b7a0fb5c2e3eb6dc867be17e6cde1ad1fac94c7dcda2909d6612c7c31532.
-        source = bytes.fromhex("80780800743b488b54247048895060")
-        state, offset, gate = manager.MANAGER_GATE.resolve(source, arch="x64")
-        self.assertEqual((state, offset, gate), ("unpatched", 0, manager.MANAGER_GATE_X64))
-        patched = gate.fix + source[len(gate.fix):]
-        self.assertEqual(manager.MANAGER_GATE.resolve(patched, arch="x64"),
-                         ("patched", 0, gate))
+        # Windows 2.38.0 PE x64, validator at file offset 0x33865ef.
+        source = bytes.fromhex(
+            "4885db754480780800743e488b54247848895060488b942480000000"
+            "48895068833d3a02a709007507488b742470eb15488b5058e8b810"
+            "d1fc488b7424704989334989530848897058c9c3488d05779da007"
+            "e85ad8c9fc31db31c9c9c3488944")
+        for displacement in (0x70, 0x78):
+            with self.subTest(displacement=displacement):
+                binary = bytearray(source)
+                binary[15] = displacement
+                state, offset, gate = manager.MANAGER_GATE.resolve(binary, arch="x64")
+                self.assertEqual((state, offset, gate), ("unpatched", 5, manager.MANAGER_GATE_X64))
+                binary[offset:offset + len(gate.fix)] = gate.fix
+                self.assertEqual(manager.MANAGER_GATE.resolve(binary, arch="x64"),
+                                 ("patched", offset, gate))
+        for auth_offset in (0x08, 0x10):
+            with self.subTest(auth_offset=auth_offset):
+                binary = bytearray(source)
+                binary[7] = auth_offset
+                state, offset, gate, match = manager.MANAGER_GATE.resolve_match(
+                    binary, arch="x64")
+                self.assertEqual((state, offset, gate),
+                                 ("unpatched", 5, manager.MANAGER_GATE_X64))
+                fix = gate.patch_bytes(match)
+                self.assertEqual(fix, bytes((0xC6, 0x40, auth_offset, 0x01, 0x90, 0x90)))
+                binary[offset:offset + len(fix)] = fix
+                self.assertEqual(manager.MANAGER_GATE.resolve(binary, arch="x64"),
+                                 ("patched", offset, gate))
+        wrong_branch = bytearray(source)
+        wrong_branch[10] += 1
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.MANAGER_GATE.resolve(wrong_branch, arch="x64")
 
     def test_current_manager_arm64_signature_and_patch(self):
         # Manager 2.19.1 Linux ELF ARM64, file offset 0x6bd13e0, SHA256
@@ -266,7 +290,7 @@ class ExtensionTests(unittest.TestCase):
     def hub_code():
         # agy 1.3.0 Windows x64, PersonalAuthValidator.Validate at 0x289100a.
         # Original SHA256: c1b0001989c4051a41f5104484de182db5014fa155053c8088baacf1663063bf.
-        return bytes.fromhex("80780800743b488b54247048895060")
+        return bytes.fromhex("4885db754180780800743b488b54247048895060")
 
     @classmethod
     def binary(cls, shared=False):
@@ -328,7 +352,7 @@ class ExtensionTests(unittest.TestCase):
                     self.assertEqual(f.read(), original)
 
     def test_failed_second_gate_restores_first_gate_and_preserves_clean_backup(self):
-        for first, second, gate in (("cli", "extension", manager.MANAGER_GATE_X64),
+        for first, second, gate in (("cli", "extension", manager.EXTENSION_GATE_X64),
                                     ("extension", "cli", manager.CLI_GATE_X64)):
             with (self.subTest(first=first), tempfile.TemporaryDirectory() as tmp,
                   contextlib.redirect_stdout(io.StringIO())):
@@ -1879,6 +1903,39 @@ class MacCodeSigningTests(unittest.TestCase):
             with open(signature, "rb") as f:
                 self.assertEqual(f.read(), b"vendor-resource-envelope")
 
+    def test_macos_restore_hides_binary_backups_while_restoring_vendor_seal(self):
+        for fail in (False, True):
+            with (self.subTest(fail=fail), tempfile.TemporaryDirectory() as tmp,
+                  contextlib.redirect_stdout(io.StringIO())):
+                app, _, _, language_server, _ = _mac_app(tmp)
+                backup = language_server + manager.BAK
+                _write(backup, b"vendor-backup")
+                patched_spec = dict(manager.SPEC["manager"],
+                                    status=lambda path: ("patched", 0))
+                seen = []
+
+                def restore_signature(path):
+                    seen.append(os.path.exists(backup))
+                    if fail:
+                        raise OSError("fixture signature failure")
+
+                with (mock.patch.dict(manager.SPEC, {"manager": patched_spec}),
+                      mock.patch.object(manager, "_mac_prepare_apps", return_value={}),
+                      mock.patch.object(manager, "_mac_is_isolated_profile", return_value=False),
+                      mock.patch.object(manager, "_mac_bundle_patch_states",
+                                        return_value={"manager": ("unpatched", language_server)}),
+                      mock.patch.object(manager, "restore_file", return_value=True),
+                      mock.patch.object(manager, "_mac_restore_bundle_signature",
+                                        side_effect=restore_signature)):
+                    rc = manager._mac_run_restore_impl(["manager"], {"manager": language_server}, tmp)
+
+                self.assertEqual(rc, 1 if fail else 0)
+                self.assertEqual(seen, [False])
+                self.assertEqual(os.path.exists(backup), fail)
+                if fail:
+                    with open(backup, "rb") as f:
+                        self.assertEqual(f.read(), b"vendor-backup")
+
     def test_macos_patch_signing_failure_rolls_back_new_gate(self):
         gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
         spec = {
@@ -1966,6 +2023,7 @@ class MacCodeSigningTests(unittest.TestCase):
               mock.patch.object(manager.os, "getxattr", None, create=True),
               mock.patch.object(manager.os, "setxattr", None, create=True),
               mock.patch.object(manager.os, "removexattr", None, create=True),
+              mock.patch.object(manager.sys, "platform", "linux"),
               mock.patch.object(manager, "_mac_command") as command):
             command.return_value.stdout = attr + "\n"
             self.assertEqual(manager._mac_xattr("list", path), [attr])

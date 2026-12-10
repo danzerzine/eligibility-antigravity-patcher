@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Patch Antigravity eligibility gates and manage Windows login profiles."""
 from __future__ import annotations
-import argparse, base64, contextlib, errno, filecmp, functools, glob, hashlib, json, mmap, os, plistlib, re, shutil, sqlite3, struct, subprocess, sys, tempfile, time
+import argparse, base64, contextlib, ctypes, errno, filecmp, functools, glob, hashlib, json, mmap, os, plistlib, re, shutil, sqlite3, struct, subprocess, sys, tempfile, time
 import datetime, math, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from xml.parsers.expat import ExpatError
@@ -14,6 +14,7 @@ BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
 TARGETS = ("cli", "manager", "ide", "extension")
+MANAGER_VERSION = 2
 
 # Utilities
 def _say(tag, msg): print(f"  [{tag}] {msg}")
@@ -88,16 +89,17 @@ def _binary_backup_matches(path, bak):
         with mapped(bak) as saved, mapped(path) as current:
             for gate in (CLI_GATE, MANAGER_GATE):
                 try:
-                    state, off, g = gate.resolve(saved, ranges, arch)
+                    state, off, g, saved_match = gate.resolve_match(saved, ranges, arch)
                 except SignatureNotFound:
                     continue
                 if state != "unpatched":
                     return False
-                current_state, current_off, current_gate = gate.resolve(current, current_ranges, current_arch)
+                current_state, current_off, current_gate, _ = gate.resolve_match(
+                    current, current_ranges, current_arch)
                 if current_off != off or current_gate is not g:
                     return False
                 if current_state == "patched":
-                    replacements.append((off, g.fix))
+                    replacements.append((off, g.patch_bytes(saved_match)))
         if not replacements:
             return False
         pos = 0
@@ -479,36 +481,45 @@ def _unique_match(pattern, data, ranges, label, accept=None):
     return found
 
 class Gate:
-    def __init__(self, sig, patched, fix, offset=0, desc="", arch=None, accept=None):
+    def __init__(self, sig, patched, fix, offset=0, desc="", arch=None, accept=None, fix_fn=None):
         self.sig, self.patched = re.compile(sig, re.S), re.compile(patched, re.S)
         self.fix, self.offset, self.desc, self.arch, self.accept = fix, offset, desc, arch, accept
-    def find(self, data, ranges=None):
-        """Return state and write offset for one unambiguous signature."""
+        self.fix_fn = fix_fn
+    def find_match(self, data, ranges=None):
+        """Return state, write offset, and the matched gate for one signature."""
         search_ranges = ranges or ((0, len(data)),)
         original = _unique_match(self.sig, data, search_ranges, "unpatched gate", self.accept)
         patched = _unique_match(self.patched, data, search_ranges, "patched gate", self.accept)
         if original and patched:
             raise SignatureAmbiguous("both patched and unpatched gate signatures are present")
         if patched:
-            return ("patched", patched.start() + self.offset)
+            return ("patched", patched.start() + self.offset, patched)
         if original:
-            return ("unpatched", original.start() + self.offset)
+            return ("unpatched", original.start() + self.offset, original)
         raise SignatureNotFound("gate signature not found (unsupported version?)")
+    def find(self, data, ranges=None):
+        kind, off, _ = self.find_match(data, ranges)
+        return kind, off
+    def patch_bytes(self, match):
+        return self.fix_fn(match) if self.fix_fn is not None else self.fix
+    def resolve_match(self, data, ranges=None, arch=None):
+        kind, off, match = self.find_match(data, ranges)
+        return kind, off, self, match
     def resolve(self, data, ranges=None, arch=None):
-        kind, off = self.find(data, ranges)
+        kind, off, _ = self.find_match(data, ranges)
         return kind, off, self
 
 class MultiGate:
     """Select one architecture-specific gate."""
     def __init__(self, *gates, desc=""):
         self.gates, self.desc = gates, desc
-    def resolve(self, data, ranges=None, arch=None):
+    def resolve_match(self, data, ranges=None, arch=None):
         matches = []
         gates = [g for g in self.gates
                  if arch is None or getattr(g, "arch", None) is None or g.arch == arch]
         for g in gates:
             try:
-                matches.append(g.resolve(data, ranges, arch))
+                matches.append(g.resolve_match(data, ranges, arch))
             except SignatureNotFound:
                 pass
         if len(matches) > 1:
@@ -516,6 +527,9 @@ class MultiGate:
         if matches:
             return matches[0]
         raise SignatureNotFound("no architecture gate signature matched (unsupported version?)")
+    def resolve(self, data, ranges=None, arch=None):
+        kind, off, gate, _ = self.resolve_match(data, ranges, arch)
+        return kind, off, gate
 
 def gate_status(path, gate):
     try:
@@ -568,13 +582,15 @@ def _gate_write(path, gate, off, g, before, app):
             ranges, arch = executable_info(writable)
             with open(writable, "r+b") as f:
                 with _scan_data(f) as data:
-                    current_kind, current_off, current_gate = gate.resolve(data, ranges, arch)
+                    current_kind, current_off, current_gate, current_match = gate.resolve_match(
+                        data, ranges, arch)
+                    fix = g.patch_bytes(current_match)
                 if current_kind != "unpatched" or current_off != off or current_gate is not g:
                     raise OSError("target changed before patch write")
                 f.seek(off)
                 if writable == path:
                     write_started = True
-                f.write(g.fix); f.flush(); os.fsync(f.fileno())
+                f.write(fix); f.flush(); os.fsync(f.fileno())
             if writable != path:
                 with mapped(writable) as data:
                     if gate.resolve(data, ranges, arch) != ("patched", off, g):
@@ -660,12 +676,47 @@ def cli_default_paths():
     return _dedup_newest(cands)
 
 # Manager auth result
-# Manager 2.19.1 Windows x64: force hasValidAuth and fall through to token attachment.
-# cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x70] ; mov [rax+0x60],rdx
-# Replacing cmp/je with mov byte[rax+8],1 ; nop*2 selects the success path.
-MANAGER_GATE_X64 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
-                        rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
-                        b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true", arch="x64")
+def _manager_x64_context(data, match, start, end):
+    # The preceding error check and the original auth check must skip to
+    # the same destination; the token attachment must follow the gate.
+    # Both constraints identify PersonalAuthValidator.Validate among the
+    # many similar byte comparisons in the Go backend.
+    pos = match.start()
+    if pos < start + 5 or data[pos - 5:pos - 1] != b"\x48\x85\xdb\x75":
+        return False
+    error_target = pos + int.from_bytes(data[pos - 1:pos], "little", signed=True)
+    if not pos + 15 <= error_target < len(data):
+        return False
+    opcode = data[pos:pos + 1]
+    if opcode == b"\x80":
+        auth_target = pos + 6 + int.from_bytes(data[pos + 5:pos + 6], "little", signed=True)
+        if error_target != auth_target:
+            return False
+    elif opcode != b"\xc6":
+        return False
+    tail = data[pos + 6:pos + 24]
+    for i in range(len(tail) - 8):
+        if (tail[i:i + 4] == b"\x48\x8b\x54\x24" and
+                tail[i + 5:i + 8] in (b"\x48\x89\x50", b"\x48\x89\x90")):
+            return True
+    return False
+
+
+def _manager_x64_fix(match):
+    # mov byte ptr [rax+<auth offset>], 1 ; nop ; nop
+    return bytes((0xC6, 0x40, match.group(0)[2], 0x01, 0x90, 0x90))
+
+
+# Manager 2.38.0 Windows x64: force hasValidAuth and attach the token.
+# cmp byte[rax+<auth offset>],0 ; je ; mov rdx,[rsp+<disp>] ; mov [rax+<field>],rdx
+# The auth field, stack displacement, and token field vary between builds;
+# the context checks the shared failure branch and the token attachment,
+# and the replacement preserves the matched auth field offset.
+MANAGER_GATE_X64 = Gate(rb"\x80\x78.\x00\x74.",
+                        rb"\xc6\x40.\x01\x90\x90",
+                        b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true",
+                        arch="x64", accept=_manager_x64_context,
+                        fix_fn=_manager_x64_fix)
 
 # Manager 2.19.1 Linux arm64: verified against the archive's language_server.
 # Force hasValidAuth and remove the token-attachment branch.
@@ -684,7 +735,12 @@ MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAut
 # Extension 1.7.0 uses agy 1.3.0 --hub: its verified Windows x64 validator
 # has the same cmp/je and token-attachment instructions as Manager 2.19.1.
 # ARM64 extension builds require their own verification before enabling them.
-EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, desc="hub hasValidAuth=true")
+# cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x70] ; mov [rax+0x60],rdx
+# Replace the check with a forced true flag and fall through.
+EXTENSION_GATE_X64 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+                          rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+                          b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true", arch="x64")
+EXTENSION_GATE = MultiGate(EXTENSION_GATE_X64, desc="hub hasValidAuth=true")
 
 def extension_default_paths():
     return _dedup_newest([os.path.join(os.path.expanduser("~"), ".gemini", "bin", _bin("agy"))])
@@ -2196,6 +2252,27 @@ def _mac_sign_transaction(entries, bundle_entitlements=None):
             raise
 
 
+def _mac_stash_bundle_backups(app, temp):
+    stash = tempfile.mkdtemp(prefix="agy-restore-backups-", dir=temp)
+    moved = []
+    for root, _, files in os.walk(app):
+        for name in files:
+            if not name.endswith(BAK):
+                continue
+            src = os.path.join(root, name)
+            dst = os.path.join(stash, os.path.relpath(src, app))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(src, dst)
+            moved.append((src, dst))
+    return moved
+
+
+def _mac_unstash_bundle_backups(moved):
+    for src, dst in moved:
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        shutil.move(dst, src)
+
+
 def _mac_restore_bundle_signature(app):
     backup = app + MAC_SIGNATURE_BAK
     if not os.path.isdir(backup):
@@ -2218,6 +2295,32 @@ def _mac_codesign_verify(path, bundle=False):
     _mac_command(args)
 
 
+@functools.lru_cache(maxsize=1)
+def _mac_listxattr_function():
+    function = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).listxattr
+    function.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    function.restype = ctypes.c_ssize_t
+    return function
+
+
+def _mac_listxattr(path):
+    function = _mac_listxattr_function()
+    encoded = os.fsencode(path)
+    nofollow = 1  # XATTR_NOFOLLOW
+    size = function(encoded, None, 0, nofollow)
+    if size == 0:
+        return []
+    if size < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), path)
+    names = ctypes.create_string_buffer(size)
+    count = function(encoded, names, size, nofollow)
+    if count < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), path)
+    return [os.fsdecode(name) for name in names.raw[:count].split(b"\0") if name]
+
+
 def _mac_xattr(action, path, attribute=None, value=None):
     """Use Python xattr APIs when available, otherwise the macOS system tool."""
     native = getattr(os, action + "xattr", None)
@@ -2228,6 +2331,8 @@ def _mac_xattr(action, path, attribute=None, value=None):
         if value is not None:
             args.append(value)
         return native(*args, follow_symlinks=False)
+    if action == "list" and sys.platform == "darwin":
+        return _mac_listxattr(path)
     # Hex transport preserves arbitrary bytes for rollback; -s never follows links.
     args = ["/usr/bin/xattr", "-s"]
     if action == "get":
@@ -2251,6 +2356,7 @@ def _mac_remove_quarantine(entries):
         root = _mac_app_bundle(path) or os.path.realpath(path)
         if root not in roots:
             roots.append(root)
+    info("checking macOS file attributes…")
     attribute = "com.apple.quarantine"
     found = []
     counts = {root: 0 for root in roots}
@@ -2431,7 +2537,15 @@ def _mac_run_restore_impl(targets, overrides, temp):
             elif remaining:
                 _mac_sign_transaction(remaining)
             else:
-                _mac_restore_bundle_signature(app)
+                moved = []
+                try:
+                    # The vendor seal predates *.agybak; keep them out of the
+                    # bundle while the original signature is restored.
+                    moved = _mac_stash_bundle_backups(app, temp)
+                    _mac_restore_bundle_signature(app)
+                except Exception:
+                    _mac_unstash_bundle_backups(moved)
+                    raise
                 ok(f"original signature restored for {os.path.basename(app)}")
         except Exception as e:
             warn(f"macOS signature restore failed: {e}"); rc = 1

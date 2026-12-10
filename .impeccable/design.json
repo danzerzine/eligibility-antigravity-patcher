@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-28T09:28:23.108005+00:00",
+  "title": "Design System: Antigravity Patcher",
+  "extensions": {
+    "colorMeta": {
+      "success": {
+        "role": "semantic",
+        "displayName": "Success Green"
+      },
+      "warning": {
+        "role": "semantic",
+        "displayName": "Warning Ochre"
+      },
+      "error": {
+        "role": "semantic",
+        "displayName": "Error Red"
+      },
+      "missing": {
+        "role": "semantic",
+        "displayName": "Missing Slate"
+      },
+      "helper": {
+        "role": "neutral",
+        "displayName": "Helper Slate"
+      },
+      "journal-background": {
+        "role": "neutral",
+        "displayName": "Journal White"
+      },
+      "journal-text": {
+        "role": "neutral",
+        "displayName": "Journal Ink"
+      }
+    },
+    "shadows": [],
+    "motion": [],
+    "breakpoints": []
+  },
+  "components": [],
+  "narrative": {
+    "northStar": "The Compact Native Utility",
+    "overview": "A compact desktop interface built from standard Tk and ttk controls. Its visible header is agy-manager; its window and packaged application are named Antigravity Patcher. System controls, concise Russian labels and a visible journal keep the workflow direct.\n\nThe component table, action row, automation settings and journal share one window. Platform theme and font metrics provide the appearance rather than a custom branded control layer.",
+    "keyCharacteristics": [
+      "One working window with the journal always visible.",
+      "Standard themed controls and native dialogs.",
+      "Written component states with supporting semantic color.",
+      "Compact spacing and platform-specific options."
+    ],
+    "rules": [
+      {
+        "name": "The Written State Rule",
+        "body": "Every component has a written state in the table; color supplements that label. Native selection highlighting can override row colors without removing the written state.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "Do preserve native control appearance and platform font metrics.",
+      "Do keep the table, direct actions, settings and journal in one window.",
+      "Do pair table state colors with written labels.",
+      "Do keep the no-selection behavior visible beside the actions.",
+      "Do distinguish Windows updater options from macOS update guidance."
+    ],
+    "donts": [
+      "Don't replace standard controls with imitation platform styling.",
+      "Don't hide the journal or routine actions behind tabs.",
+      "Don't report an unsupported build as patched.",
+      "Don't describe the open-window watcher as a hidden service."
+    ]
+  }
+}

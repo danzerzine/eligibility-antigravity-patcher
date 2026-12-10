@@ -109,6 +109,25 @@ Runs purely on the Python Standard Library (no installation required). Ideal for
 
 ---
 
+#### Option C: Windows and macOS desktop application
+
+Python is bundled: `dist/Antigravity-Patcher.exe` for Windows x64 and `dist/Antigravity Patcher.app` for Apple Silicon macOS. The Mac transfer archive is `dist/Antigravity-Patcher-macOS-arm64.zip`. The interface is in Russian.
+
+- **Component table** — patch state and paths. **Patch** processes selected rows, or all found components when nothing is selected. **Restore** returns their original backups; **Choose file…** sets the path for the highlighted component.
+- **Обновить Antigravity…** — on macOS, quit Antigravity Desktop with ⌘Q and click the button. The patcher downloads the official ZIP, verifies its SHA-512 and Google signature, installs the new version over the current one and logs the backup path. The new version retains its Google signature. On Windows, **Обновить и пропатчить** downloads the official installer, verifies SHA-512, closes the application, installs the update and reapplies the patch.
+- **Auto-patch** — check for changed files at the chosen interval while the window is open. Windows also offers a background watcher at login and optional update installation while Antigravity is closed.
+- **Journal** — operation details and errors directly below the actions and settings. All actions stay in one window.
+- **Update patcher rules** — download `manager.py` from GitHub over HTTPS and validate the module before use. Packaged applications store rules in the user data directory, outside the application. Source runs inside a repository use `git pull --ff-only`.
+
+On macOS, the **Auto-patch** section provides explicit consent for the Library Validation exception during manual patching; it is off by default. See the explanation and implications above.
+
+Windows build: `powershell -ExecutionPolicy Bypass -File .\build-windows.ps1` (requires Python with Tk; the script creates a temporary environment and installs PyInstaller). macOS build: `PYTHON=/path/to/python ./build-macos.sh` (requires Python with Tk and PyInstaller 6.22.3). Build on the target OS; the Mac architecture follows the builder's Python architecture. The Mac application has a local ad-hoc signature without Apple notarization.
+
+> [!NOTE]
+> Auto-patch never closes Antigravity. Automatic Windows update installation is off by default. Unsupported builds are left untouched; update the patcher rules and check again.
+
+---
+
 ## <a id="bypass"></a>🔓 Location Restriction Bypass
 
 The patcher neutralizes local eligibility checks and directs each client into its corresponding success path.
@@ -213,8 +232,8 @@ At startup, the CLI reads the `hasValidAuth` field (the byte at offset `+8`) of 
 
 The Electron Manager communicates with a local Go backend `language_server.exe` via connect-rpc. The `hasValidAuth` verdict (the byte at offset `+8` of the AuthResult) is decided in a single root location — the `authclient.(*PersonalAuthValidator).Validate` function.
 
-1. **x64 builds:** The patcher finds the validator's unique gate signature: `cmp byte ptr [rax+8],0` → `je` (skips the success path) → `mov rdx,[rsp+0x70]` → `mov [rax+0x60],rdx`. The context instructions are fixed; only the branch displacement may vary.
-   The same instruction sequence is verified in the Windows x64 agy 1.3.0 hub backend and reused by the `extension` target without maintaining duplicate signatures.
+1. **x64 builds:** The patcher finds the validator gate signature: `cmp byte ptr [rax+<auth offset>],0` → `je` (skips the success path) → `mov rdx,[rsp+<disp>]` → `mov [rax+<field>],rdx`. The `hasValidAuth` field offset, stack displacement, and token field may vary between builds; the context validates the shared error branch (`test rbx,rbx` → `jne` to the same target) and the token attachment following the gate. The replacement is computed from the matched field offset, so the patch stays correct after recompilation.
+   The same instruction sequence is verified in the Windows x64 agy 1.3.0 hub backend and maintained as a separate signature for the `extension` target.
 2. The check and jump are overwritten with `mov byte ptr [rax+8],1` + `NOP`: the flag is forced to `true` and the conditional jump is removed, so execution continues along the success path.
 3. This validator's result is returned by `GetAuthStatus` and used by the login routine, so both locations receive the same forced-success verdict during initial login and subsequent restarts.
 4. **arm64 builds** (Linux arm64 and Apple Silicon macOS) contain the same gate in AArch64 code: `ldrb w3,[x0,#8]` → `tbz w3,#0,skip` → `ldp x3,x4,[sp,#0x80]` → `stp x3,x4,[x0,#0x60]`. The patch rewrites `ldrb;tbz` into `mov w3,#1 ; strb w3,[x0,#8]`, forcing the flag to `true`, removing the conditional jump, and continuing along the success path. The signature fixes the current context instructions and allows only the branch displacement to vary. The `MultiGate` class automatically selects the x64 or arm64 signature.
