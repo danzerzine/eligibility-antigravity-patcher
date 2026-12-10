@@ -1,4 +1,5 @@
 import base64
+import importlib.util
 import contextlib
 import errno
 import io
@@ -354,6 +355,28 @@ class SymbolGateTests(unittest.TestCase):
         image = _go_image("arm64-elf", bytes(code) + pcln, len(code) + len(pcln))
         with self.assertRaises(manager.SignatureAmbiguous):
             manager.GO_CLI_GATE_ARM64.resolve(image, arch="arm64")
+
+class CheckSignatureToolTests(unittest.TestCase):
+    def _tool(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "tools", "check_signatures.py")
+        spec = importlib.util.spec_from_file_location("check_signatures", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_reports_recognized_and_broken_builds(self):
+        # CLI 1.4.0 Windows x64 gate bytes inside a minimal PE image.
+        code = bytes.fromhex(
+            "4885c90f841e020000807908000f85140200004889c890e81bdbfcff"
+            "48898424e000000048899c24e800000048898c24f0000000")
+        good = bytearray(_minimal_pe(code=code))
+        struct.pack_into("<I", good, 0x98 + 16, len(code))
+        tool = self._tool()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            recognized = os.path.join(tmp, "recognized.exe"); _write(recognized, bytes(good))
+            broken = os.path.join(tmp, "broken.exe"); _write(broken, _minimal_pe(code=b"\x90" * 40))
+            self.assertEqual(tool.main(["--quiet", broken]), 1)
+            self.assertEqual(tool.main(["--quiet", recognized]), 0)
 
 
 class ExecutableRangeTests(unittest.TestCase):

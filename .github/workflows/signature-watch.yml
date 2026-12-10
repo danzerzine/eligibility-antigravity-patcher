@@ -1,0 +1,80 @@
+name: signature-watch
+
+# Watches upstream Antigravity CLI releases and verifies that the shipped
+# binaries still expose the eligibility gate. Broken recognition opens an
+# issue with the build listing; the next clean release closes it.
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: signature-watch
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM: google-antigravity/antigravity-cli
+      LABEL: signature-break
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the latest release binaries
+        id: download
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          mkdir -p bins
+          gh release download "$tag" --repo "$UPSTREAM" --dir bins --clobber
+          for asset in bins/*; do
+            case "$asset" in
+              *.tar.gz)
+                dir="${asset%.tar.gz}"; mkdir -p "$dir"; tar xzf "$asset" -C "$dir" ;;
+              *.zip)
+                dir="${asset%.zip}"; mkdir -p "$dir"; unzip -qo "$asset" -d "$dir" ;;
+            esac
+          done
+          find bins -mindepth 2 -type f -size +1M | sort > binaries.txt
+          cat binaries.txt
+
+      - name: Verify gate recognition
+        id: verify
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          python3 tools/check_signatures.py --quiet $(cat binaries.txt) | tee result.txt
+
+      - name: Report
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TAG: ${{ steps.download.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh label create "$LABEL" --color B60205 \
+            --description "CLI signature no longer matches an upstream build" 2>/dev/null || true
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$LABEL" --state open \
+            --search "in:title $TAG" --json number --jq '.[0].number // empty')
+          if [ "${{ steps.verify.outcome }}" = "success" ]; then
+            if [ -n "$existing" ]; then
+              gh issue close "$existing" --repo "$GITHUB_REPOSITORY" \
+                --comment "Signatures resolve again on $TAG ($RUN_URL)."
+            fi
+            exit 0
+          fi
+          body=$(printf '%s\n\nRun: %s' "$(cat result.txt)" "$RUN_URL")
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "$LABEL" \
+              --title "Broken CLI signature on Antigravity $TAG" --body "$body"
+          fi
+          exit 1
