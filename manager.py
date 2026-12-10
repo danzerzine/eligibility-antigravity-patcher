@@ -663,6 +663,8 @@ class GoGate:
         self.fix_fn, self.fix = fix_fn, b""
         self.desc, self.arch, self.verify = desc, arch, verify
     def _sites(self, data):
+        if not isinstance(data, (bytes, bytearray)):
+            data = bytes(data)
         try:
             text_off, start, end = _go_function_range(data, self.func)
             text = _text_window(data)
@@ -752,6 +754,8 @@ class Gate:
         self.fix_fn = fix_fn
     def find_match(self, data, ranges=None):
         """Return state, write offset, and the matched gate for one signature."""
+        if not isinstance(data, (bytes, bytearray)):
+            data = bytes(data)
         search_ranges = ranges or ((0, len(data)),)
         original = _unique_match(self.sig, data, search_ranges, "unpatched gate", self.accept)
         patched = _unique_match(self.patched, data, search_ranges, "patched gate", self.accept)
