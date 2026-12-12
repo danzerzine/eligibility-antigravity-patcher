@@ -306,7 +306,7 @@ class GateStateTests(unittest.TestCase):
         self.assertEqual((state, offset, gate), ("unpatched", 4, manager.MANAGER_GATE_ARM64))
         patched = source[:offset] + gate.fix + source[offset + len(gate.fix):]
         self.assertEqual(patched, bytes.fromhex(
-            "e32b40f92400805264000039e4174aa9641406a9"))
+            "e32b40f92400805264200039e4174aa9641406a9"))
         self.assertEqual(manager.MANAGER_ELIGIBILITY_GATE.resolve(patched, arch="arm64"),
                          ("patched", 4, gate))
 

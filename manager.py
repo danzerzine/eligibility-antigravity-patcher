@@ -14,7 +14,7 @@ BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
 TARGETS = ("cli", "manager", "ide", "extension")
-MANAGER_VERSION = 6
+MANAGER_VERSION = 7
 
 # Utilities
 def _say(tag, msg): print(f"  [{tag}] {msg}")
@@ -1183,9 +1183,9 @@ MANAGER_GATE_X64 = Gate(rb"(?:\x41)?\x80[\x78-\x7f].\x00\x74.",
 # Only the tbz displacement varies; Rt=w4 and bit #0 stay fixed.
 MANAGER_GATE_ARM64 = Gate(rb"\xe3\x2b\x40\xf9\x64\x20\x40\x39\xa4[\x00-\xff][\x00-\x07]\x36"
                           rb"\xe4\x17\x4a\xa9\x64\x14\x06\xa9",
-                          rb"\xe3\x2b\x40\xf9\x24\x00\x80\x52\x64\x00\x00\x39"
+                          rb"\xe3\x2b\x40\xf9\x24\x00\x80\x52\x64\x20\x00\x39"
                           rb"\xe4\x17\x4a\xa9\x64\x14\x06\xa9",
-                          b"\x24\x00\x80\x52\x64\x00\x00\x39", offset=4,
+                          b"\x24\x00\x80\x52\x64\x20\x00\x39", offset=4,
                           desc="hasValidAuth=true (arm64)", arch="arm64")
 
 MANAGER_ELIGIBILITY_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
