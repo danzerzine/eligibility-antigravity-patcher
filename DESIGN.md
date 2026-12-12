@@ -134,7 +134,9 @@ runs. Hover, pressed, focus and disabled rendering belong to the native theme.
 The watcher uses a standard checkbox and a compact spinbox accepting 1–60
 minutes. Windows exposes installer automation and login autostart. macOS exposes
 an opt-in Library Validation exception for manual patching with a separate help
-dialog. The watcher runs while the utility is open.
+dialog; the consent is remembered, covers patch-after-update and auto-patching,
+and a signing conflict triggers one retry with the exception. The watcher runs
+while the utility is open.
 
 ### Journal and feedback
 

@@ -252,6 +252,49 @@ class GuiActionTests(unittest.TestCase):
             dialogs.showinfo.assert_called_once()
         app.manager.run.assert_not_called()
 
+    def test_patch_retries_once_with_library_validation_exception(self):
+        app = agy_gui.Application.__new__(agy_gui.Application)
+        app.manager = mock.Mock()
+        app.manager.run.side_effect = [1, 0]
+        app.manager.resolve.return_value = ("/Applications/Antigravity IDE.app/Contents/"
+                                            "Resources/app/out/main.js")
+        app.manager._mac_app_bundle.return_value = "/Applications/Antigravity IDE.app"
+        app.manager._mac_library_validation_entitlements.side_effect = OSError("conflict")
+        app.queue = queue.Queue()
+        app._emit = lambda message: None
+        with mock.patch.object(agy_gui.sys, "platform", "darwin"):
+            self.assertEqual(app._run_patch(["ide"], {}, False), 0)
+        self.assertEqual(app.manager.run.call_count, 2)
+        self.assertEqual(app.manager.run.call_args.kwargs,
+                         {"macos_disable_library_validation": True})
+        self.assertEqual(app.queue.get_nowait(), ("library", True))
+
+    def test_patch_retry_requires_a_signing_conflict(self):
+        app = agy_gui.Application.__new__(agy_gui.Application)
+        app.manager = mock.Mock()
+        app.manager.run.return_value = 1
+        app.manager.resolve.return_value = "/tmp/agy"
+        app.manager._mac_app_bundle.return_value = "/Applications/Antigravity.app"
+        app.manager._mac_library_validation_entitlements.return_value = None
+        app.queue = queue.Queue()
+        app._emit = lambda message: None
+        with mock.patch.object(agy_gui.sys, "platform", "darwin"):
+            self.assertEqual(app._run_patch(["manager"], {}, False), 1)
+        self.assertEqual(app.manager.run.call_count, 1)
+        self.assertNotIn("macos_disable_library_validation",
+                         app.manager.run.call_args.kwargs)
+        self.assertTrue(app.queue.empty())
+
+    def test_library_validation_consent_is_remembered(self):
+        app = agy_gui.Application.__new__(agy_gui.Application)
+        app.settings = {}
+        app.library_var = mock.Mock()
+        app.library_var.get.return_value = True
+        app._save_settings = mock.Mock()
+        app._on_library()
+        self.assertTrue(app.settings["library"])
+        app._save_settings.assert_called_once()
+
     def test_macos_checks_its_own_update_feed(self):
         app = agy_gui.Application.__new__(agy_gui.Application)
         app.queue = queue.Queue()
@@ -305,6 +348,7 @@ class ManagerProxyTests(unittest.TestCase):
             pass
 
         app = App()
+        app.settings = {}
         app.manager = type("First", (), {"TARGETS": ("cli",)})()
         proxy = agy_gui._ManagerProxy(app)
         self.assertEqual(proxy.TARGETS, ("cli",))
@@ -314,8 +358,15 @@ class ManagerProxyTests(unittest.TestCase):
         app.manager = mock.Mock()
         proxy.scan({})
         app.manager.scan.assert_called_once_with(app.overrides)
-        proxy.run("patch", ["cli"], {})
+        with mock.patch.object(agy_gui.sys, "platform", "win32"):
+            proxy.run("patch", ["cli"], {})
         app.manager.run.assert_called_once_with("patch", ["cli"], app.overrides)
+        app.manager.run.reset_mock()
+        app.settings = {"library": True}
+        with mock.patch.object(agy_gui.sys, "platform", "darwin"):
+            proxy.run("patch", ["cli"], {})
+        app.manager.run.assert_called_once_with(
+            "patch", ["cli"], app.overrides, macos_disable_library_validation=True)
 
 
 class AutostartTests(unittest.TestCase):

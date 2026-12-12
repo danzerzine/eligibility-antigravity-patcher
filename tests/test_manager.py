@@ -230,10 +230,11 @@ class GateStateTests(unittest.TestCase):
             # 4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4.
             (manager.MANAGER_GATE, manager.MANAGER_GATE_X64, 0,
              "80780800743e488b54247848895060"),
-            # Manager 2.38.0 Windows ARM64, offset 0x2dc6a4c, SHA256
-            # aeb6f3dd0220054226da07c1294a169033a2cb1034cdda4ebd48d1a5fb0b99bf.
-            (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 0,
-             "03204039a3010036e31348a9031006a9"),
+            # Manager 2.40.0 macOS arm64, offset 0x1dbf5a8 (file 0x1dbf5ac for the
+            # ldrb), SHA256 of the shipped language_server
+            # b24bcf18cf32821ab1ceff18f9c7bd3f5298f2eb83c7af7ec9f037f29f76c5c8.
+            (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 4,
+             "e32b40f964204039a4010036e4174aa9641406a9"),
             # Extension 1.14.0 / agy 1.5.25 Windows x64, offset 0x2748ed4, SHA256
             # c6b97f2ed1745ebca73357ef7299e16f65f03dc36e60a7e1a6c26121e0d6e954.
             # High-register (REX.B) auth check: the match starts after the test/jne.
@@ -298,21 +299,23 @@ class GateStateTests(unittest.TestCase):
             manager.MANAGER_GATE.resolve(wrong_branch, arch="x64")
 
     def test_current_manager_arm64_signature_and_patch(self):
-        # Manager 2.19.1 Linux ELF ARM64, file offset 0x6bd13e0, SHA256
-        # 6f738eba385f68d66c83dfd50546346a30688422d364fa398d2f9155586853da.
-        source = bytes.fromhex("03204039a3010036e31348a9031006a9")
+        # Manager 2.40.0 macOS Mach-O arm64, file offset 0x1dbf5a8, SHA256
+        # b24bcf18cf32821ab1ceff18f9c7bd3f5298f2eb83c7af7ec9f037f29f76c5c8.
+        source = bytes.fromhex("e32b40f964204039a4010036e4174aa9641406a9")
         state, offset, gate = manager.MANAGER_GATE.resolve(source, arch="arm64")
-        self.assertEqual((state, offset, gate), ("unpatched", 0, manager.MANAGER_GATE_ARM64))
-        patched = gate.fix + source[len(gate.fix):]
+        self.assertEqual((state, offset, gate), ("unpatched", 4, manager.MANAGER_GATE_ARM64))
+        patched = source[:offset] + gate.fix + source[offset + len(gate.fix):]
+        self.assertEqual(patched, bytes.fromhex(
+            "e32b40f92400805264000039e4174aa9641406a9"))
         self.assertEqual(manager.MANAGER_GATE.resolve(patched, arch="arm64"),
-                         ("patched", 0, gate))
+                         ("patched", 4, gate))
 
     def test_arm64_signatures_require_correct_registers(self):
         cases = (
             (manager.CLI_GATE,
              "821500b5800c00b402204039420c00379457ff97"
              "e0870ea9e28f0fa9e49710a9e69f11a9"),
-            (manager.MANAGER_GATE, "03204039a4010036e31348a9031006a9"),
+            (manager.MANAGER_GATE, "e32b40f965204039a4010036e4174aa9641406a9"),
         )
         for gate, hex_source in cases:
             with self.subTest(target=gate.desc), self.assertRaises(manager.SignatureNotFound):
@@ -990,10 +993,10 @@ class DesktopProfileTests(unittest.TestCase):
             _, server, _ = self.fixture(tmp)
             original = self.token_binary()
             # Real Manager ARM64 gate, separate from the credential constructor.
-            original[0x240:0x250] = bytes.fromhex("03204039a3010036e31348a9031006a9")
+            original[0x230:0x244] = bytes.fromhex("e32b40f964204039a4010036e4174aa9641406a9")
             struct.pack_into("<Q", original, 32 + 72 + 40, 0x50)
             patched = bytearray(original)
-            patched[0x240:0x248] = manager.MANAGER_GATE_ARM64.fix
+            patched[0x234:0x23c] = manager.MANAGER_GATE_ARM64.fix
             _write(server, patched)
             _write(server + manager.BAK, original)
             self.assertEqual(manager.desktop_profile_create("work", {"manager": server}), 0)
@@ -1049,10 +1052,10 @@ class DesktopProfileTests(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO())):
             _, server, _ = self.fixture(tmp)
             original = self.token_binary()
-            original[0x240:0x250] = bytes.fromhex("03204039a3010036e31348a9031006a9")
+            original[0x230:0x244] = bytes.fromhex("e32b40f964204039a4010036e4174aa9641406a9")
             struct.pack_into("<Q", original, 32 + 72 + 40, 0x50)
             patched = bytearray(original)
-            patched[0x240:0x248] = manager.MANAGER_GATE_ARM64.fix
+            patched[0x234:0x23c] = manager.MANAGER_GATE_ARM64.fix
             _write(server, patched)
             _write(server + manager.BAK, original)
             manager.desktop_profile_create("work", {"manager": server})

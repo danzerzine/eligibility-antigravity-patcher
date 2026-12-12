@@ -51,7 +51,7 @@ MANAGER_SOURCE = ("https://raw.githubusercontent.com/QNIX-Dev/"
                   "eligibility-antigravity-patcher/main/manager.py")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 CREATE_NO_WINDOW = 0x08000000
-DEFAULT_SETTINGS = {"watch": False, "interval": 120, "auto_update": False}
+DEFAULT_SETTINGS = {"watch": False, "interval": 120, "auto_update": False, "library": False}
 REQUIRED_MANAGER_ATTRS = ("MANAGER_VERSION", "TARGETS", "SPEC", "scan", "run", "resolve",
                           "is_locked", "CLI_GATE", "MANAGER_GATE", "EXTENSION_GATE")
 STATUS_LABEL = {"patched": "пропатчено", "unpatched": "не пропатчено",
@@ -842,7 +842,11 @@ class _ManagerProxy:
         return self.app.manager.scan({**self.app.overrides, **overrides})
 
     def run(self, action, targets, overrides):
-        return self.app.manager.run(action, targets, {**self.app.overrides, **overrides})
+        overrides = {**self.app.overrides, **overrides}
+        if sys.platform == "darwin" and self.app.settings.get("library"):
+            return self.app.manager.run(action, targets, overrides,
+                                        macos_disable_library_validation=True)
+        return self.app.manager.run(action, targets, overrides)
 
 
 class Application:
@@ -931,7 +935,7 @@ class Application:
         second.pack(fill="x", pady=(6, 0))
         self.auto_update_var = tk.BooleanVar(value=bool(self.settings.get("auto_update")))
         self.autostart_var = tk.BooleanVar(value=autostart_enabled())
-        self.library_var = tk.BooleanVar(value=False)
+        self.library_var = tk.BooleanVar(value=bool(self.settings.get("library")))
         if os.name == "nt":
             ttk.Checkbutton(second, text="Устанавливать обновления, когда Antigravity закрыта",
                             variable=self.auto_update_var,
@@ -940,7 +944,8 @@ class Application:
                             command=self._on_autostart).pack(side="right")
         elif sys.platform == "darwin":
             ttk.Checkbutton(second, text="Исключение Library Validation для ручного патча",
-                            variable=self.library_var).pack(side="left")
+                            variable=self.library_var,
+                            command=self._on_library).pack(side="left")
             ttk.Button(second, text="Подробнее", command=self._mac_signing_help).pack(side="right")
         ttk.Label(options, text="Проверка работает, пока окно открыто.",
                   foreground="#596779").pack(anchor="w", pady=(6, 0))
@@ -960,6 +965,7 @@ class Application:
     def _mac_update(self):
         if sys.platform != "darwin" or self.busy:
             return
+        library = bool(self.library_var.get())
 
         def update():
             app, current, info = fetch_mac_update(self.manager)
@@ -970,6 +976,8 @@ class Application:
             install_mac_update(app, info, self._emit,
                                lambda done, total: self.queue.put(("progress", done, total)))
             self.queue.put(("version", version, version, None))
+            self._emit("— Применение патча")
+            return self._run_patch(list(self.manager.TARGETS), {}, library)
 
         if messagebox.askyesno("Обновление Antigravity",
                                "Закрой Antigravity (⌘Q). Патчер скачает и установит "
@@ -1032,6 +1040,9 @@ class Application:
                     self._render(message[1], message[2])
                 elif kind == "version":
                     self._render_version(*message[1:])
+                elif kind == "library":
+                    self.library_var.set(True)
+                    self._on_library()
                 elif kind == "progress":
                     self._show_progress(message[1], message[2])
                 elif kind == "done":
@@ -1155,12 +1166,38 @@ class Application:
             return
         overrides = dict(self.overrides)
         library = bool(self.library_var.get())
+
         def patch():
-            if sys.platform == "darwin":
-                return self.manager.run("patch", targets, overrides,
-                    macos_disable_library_validation=library)
-            return self.manager.run("patch", targets, overrides)
+            return self._run_patch(targets, overrides, library)
         self._start("Применение патча", patch)
+
+    def _run_patch(self, targets, overrides, library=False):
+        if sys.platform != "darwin":
+            return self.manager.run("patch", targets, overrides)
+        if library:
+            return self.manager.run("patch", targets, overrides,
+                                    macos_disable_library_validation=True)
+        code = self.manager.run("patch", targets, overrides)
+        if code and self._library_conflict(targets, overrides):
+            self._emit("Подпись Electron требует исключение Library Validation — "
+                       "повторяю с разрешением для этого приложения")
+            self.queue.put(("library", True))
+            return self.manager.run("patch", targets, overrides,
+                                    macos_disable_library_validation=True)
+        return code
+
+    def _library_conflict(self, targets, overrides):
+        for target in targets:
+            override = overrides.get(target)
+            path = override or self.manager.resolve(target, override)
+            app = self.manager._mac_app_bundle(path) if path else None
+            if not app:
+                continue
+            try:
+                self.manager._mac_library_validation_entitlements(app)
+            except OSError:
+                return True
+        return False
 
     def _on_restore(self):
         targets = [target for target in self._selected_targets()
@@ -1218,13 +1255,14 @@ class Application:
         if not messagebox.askyesno("Обновление Antigravity", text):
             return
         config = self.update_config
+        library = bool(self.library_var.get())
         self._start("Обновление Antigravity",
-                    lambda: self._install_update(config, info))
+                    lambda: self._install_update(config, info, library))
 
-    def _install_update(self, config, info):
+    def _install_update(self, config, info, library=False):
         update_antigravity(self.manager, config, info, self._emit,
                            lambda done, total: self.queue.put(("progress", done, total)))
-        return self.manager.run("patch", list(self.manager.TARGETS), {})
+        return self._run_patch(list(self.manager.TARGETS), {}, library)
 
     def _on_signatures(self):
         if not messagebox.askyesno(
@@ -1262,6 +1300,10 @@ class Application:
 
     def _on_auto_update(self):
         self.settings["auto_update"] = bool(self.auto_update_var.get())
+        self._save_settings()
+
+    def _on_library(self):
+        self.settings["library"] = bool(self.library_var.get())
         self._save_settings()
 
     def _on_autostart(self):

@@ -14,7 +14,7 @@ BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
 TARGETS = ("cli", "manager", "ide", "extension")
-MANAGER_VERSION = 3
+MANAGER_VERSION = 4
 
 # Utilities
 def _say(tag, msg): print(f"  [{tag}] {msg}")
@@ -1068,17 +1068,18 @@ MANAGER_GATE_X64 = Gate(rb"(?:\x41)?\x80[\x78-\x7f].\x00\x74.",
                         arch="x64", accept=_manager_x64_context,
                         fix_fn=_manager_x64_fix)
 
-# Manager 2.38.0 Windows arm64: verified against the installer's language_server.exe.
-# Force hasValidAuth and remove the token-attachment branch.
-#   ldrb w3,[x0,#8] ; tbz w3,#0,skip  ->  mov w3,#1 ; strb w3,[x0,#8]
-# Keep the current ldp x3,x4,[sp,#0x80] ; stp x3,x4,[x0,#0x60] context.
-# Only the tbz displacement varies; Rt=w3 and bit #0 stay fixed.
-MANAGER_GATE_ARM64 = Gate(rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3]."
-                          rb"[\x00-\x07]\x36\xe3\x13\x48\xa9\x03\x10\x06\xa9",
-                          rb"\x23\x00\x80\x52\x03\x20\x00\x39\xe3\x13\x48\xa9"
-                          rb"\x03\x10\x06\xa9",
-                          b"\x23\x00\x80\x52\x03\x20\x00\x39", desc="hasValidAuth=true (arm64)",
-                          arch="arm64")
+# Manager 2.40.0 macOS arm64: verified against the shipped language_server.
+# Force hasValidAuth and keep the token attachment that follows the branch.
+#   ldrb w4,[x3,#8] ; tbz w4,#0,skip  ->  mov w4,#1 ; strb w4,[x3,#8]
+# Keep the ldr x3,[sp,#0x50] before and the ldp x4,x5,[sp,#0xa0] ;
+# stp x4,x5,[x3,#0x60] token attachment after the branch.
+# Only the tbz displacement varies; Rt=w4 and bit #0 stay fixed.
+MANAGER_GATE_ARM64 = Gate(rb"\xe3\x2b\x40\xf9\x64\x20\x40\x39\xa4[\x00-\xff][\x00-\x07]\x36"
+                          rb"\xe4\x17\x4a\xa9\x64\x14\x06\xa9",
+                          rb"\xe3\x2b\x40\xf9\x24\x00\x80\x52\x64\x00\x00\x39"
+                          rb"\xe4\x17\x4a\xa9\x64\x14\x06\xa9",
+                          b"\x24\x00\x80\x52\x64\x00\x00\x39", offset=4,
+                          desc="hasValidAuth=true (arm64)", arch="arm64")
 
 MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
 
