@@ -14,7 +14,7 @@ BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
 TARGETS = ("cli", "manager", "ide", "extension")
-MANAGER_VERSION = 5
+MANAGER_VERSION = 6
 
 # Utilities
 def _say(tag, msg): print(f"  [{tag}] {msg}")
@@ -1086,21 +1086,20 @@ GO_CLI_GATE = MultiGate(GO_CLI_GATE_X64, GO_CLI_GATE_ARM64, desc="eligibility sc
 # rebuilt ones. Both keep the unique-match rule and fail closed together.
 CLI_ELIGIBILITY_GATE = FallbackGate(CLI_GATE_BYTES, GO_CLI_GATE, desc="eligibility screen off")
 
-# Newer CLIs sign in through a unified flow that commits a consumer plan before
-# the token is stored; the plan commit runs authclient.checkFreeTierEligibility,
-# which rejects an account whose allowedTiers lack free-tier even when the server
-# reports a paid tier. The function returns nil x0 when the region check passes
-# and every caller tests `cbnz x0`, so return nil unconditionally:
-# `cbz x0,loop` -> `b success`. The eligibility gate above still covers the
-# older hasValidAuth branch that remains reachable.
-CLI_REGION_GATE_ARM64 = FuncGate(
+# Newer CLIs and the desktop backend run a plan check through
+# authclient.checkFreeTierEligibility, which rejects an account whose
+# allowedTiers lack free-tier even when the server reports a paid tier. The
+# function returns nil x0 when the region check passes and every caller tests
+# `cbnz x0`, so return nil unconditionally: `cbz x0,loop` -> `b success`. The
+# hasValidAuth gates above still cover the older branch that remains reachable.
+REGION_GATE_ARM64 = FuncGate(
     b".checkFreeTierEligibility",
     rb"\x60\x00\x00\xb4\x03\x10\x41\xa9",
     rb"\x1c\x00\x00\x14\x03\x10\x41\xa9",
     b"\x1c\x00\x00\x14", desc="region check off (arm64)", arch="arm64")
 
-CLI_GATE = CombinedGate(CLI_ELIGIBILITY_GATE, CLI_REGION_GATE_ARM64,
-                        optional=(CLI_REGION_GATE_ARM64,), desc="eligibility screen off")
+CLI_GATE = CombinedGate(CLI_ELIGIBILITY_GATE, REGION_GATE_ARM64,
+                        optional=(REGION_GATE_ARM64,), desc="eligibility screen off")
 
 
 def cli_default_paths():
@@ -1189,7 +1188,9 @@ MANAGER_GATE_ARM64 = Gate(rb"\xe3\x2b\x40\xf9\x64\x20\x40\x39\xa4[\x00-\xff][\x0
                           b"\x24\x00\x80\x52\x64\x00\x00\x39", offset=4,
                           desc="hasValidAuth=true (arm64)", arch="arm64")
 
-MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
+MANAGER_ELIGIBILITY_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
+MANAGER_GATE = CombinedGate(MANAGER_ELIGIBILITY_GATE, REGION_GATE_ARM64,
+                            optional=(REGION_GATE_ARM64,), desc="hasValidAuth=true")
 
 # Extension reuses the verified Manager x64 gate.
 # ARM64 extension builds require their own verification before enabling them.
@@ -2961,7 +2962,10 @@ def _mac_run_restore_impl(targets, overrides, temp):
             warn(f"macOS signature backup failed: {app_failures[app]}")
             rc = 1; continue
         try:
-            if spec["status"](path)[0] == "patched":
+            gate = {"cli": CLI_GATE, "manager": MANAGER_GATE,
+                    "extension": EXTENSION_GATE}.get(t)
+            if (spec["status"](path)[0] == "patched" or
+                    (gate and _gate_patched_anywhere(path, gate))):
                 if profiles.get(app):
                     saved = os.path.join(temp, str(len(previous)))
                     _copy_binary(path, saved)

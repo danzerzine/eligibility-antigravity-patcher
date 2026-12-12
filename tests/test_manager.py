@@ -228,12 +228,12 @@ class GateStateTests(unittest.TestCase):
              "e0870ea9e28f0fa9e49710a9e69f11a9"),
             # Manager 2.38.0 Windows x64, offset 0x33865f4, SHA256
             # 4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4.
-            (manager.MANAGER_GATE, manager.MANAGER_GATE_X64, 0,
+            (manager.MANAGER_ELIGIBILITY_GATE, manager.MANAGER_GATE_X64, 0,
              "80780800743e488b54247848895060"),
             # Manager 2.40.0 macOS arm64, offset 0x1dbf5a8 (file 0x1dbf5ac for the
             # ldrb), SHA256 of the shipped language_server
             # b24bcf18cf32821ab1ceff18f9c7bd3f5298f2eb83c7af7ec9f037f29f76c5c8.
-            (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 4,
+            (manager.MANAGER_ELIGIBILITY_GATE, manager.MANAGER_GATE_ARM64, 4,
              "e32b40f964204039a4010036e4174aa9641406a9"),
             # Extension 1.14.0 / agy 1.5.25 Windows x64, offset 0x2748ed4, SHA256
             # c6b97f2ed1745ebca73357ef7299e16f65f03dc36e60a7e1a6c26121e0d6e954.
@@ -275,39 +275,39 @@ class GateStateTests(unittest.TestCase):
             with self.subTest(displacement=displacement):
                 binary = bytearray(source)
                 binary[15] = displacement
-                state, offset, gate = manager.MANAGER_GATE.resolve(binary, arch="x64")
+                state, offset, gate = manager.MANAGER_ELIGIBILITY_GATE.resolve(binary, arch="x64")
                 self.assertEqual((state, offset, gate), ("unpatched", 5, manager.MANAGER_GATE_X64))
                 binary[offset:offset + len(gate.fix)] = gate.fix
-                self.assertEqual(manager.MANAGER_GATE.resolve(binary, arch="x64"),
+                self.assertEqual(manager.MANAGER_ELIGIBILITY_GATE.resolve(binary, arch="x64"),
                                  ("patched", offset, gate))
         for auth_offset in (0x08, 0x10):
             with self.subTest(auth_offset=auth_offset):
                 binary = bytearray(source)
                 binary[7] = auth_offset
-                state, offset, gate, match = manager.MANAGER_GATE.resolve_match(
+                state, offset, gate, match = manager.MANAGER_ELIGIBILITY_GATE.resolve_match(
                     binary, arch="x64")
                 self.assertEqual((state, offset, gate),
                                  ("unpatched", 5, manager.MANAGER_GATE_X64))
                 fix = gate.patch_bytes(match)
                 self.assertEqual(fix, bytes((0xC6, 0x40, auth_offset, 0x01, 0x90, 0x90)))
                 binary[offset:offset + len(fix)] = fix
-                self.assertEqual(manager.MANAGER_GATE.resolve(binary, arch="x64"),
+                self.assertEqual(manager.MANAGER_ELIGIBILITY_GATE.resolve(binary, arch="x64"),
                                  ("patched", offset, gate))
         wrong_branch = bytearray(source)
         wrong_branch[10] += 1
         with self.assertRaises(manager.SignatureNotFound):
-            manager.MANAGER_GATE.resolve(wrong_branch, arch="x64")
+            manager.MANAGER_ELIGIBILITY_GATE.resolve(wrong_branch, arch="x64")
 
     def test_current_manager_arm64_signature_and_patch(self):
         # Manager 2.40.0 macOS Mach-O arm64, file offset 0x1dbf5a8, SHA256
         # b24bcf18cf32821ab1ceff18f9c7bd3f5298f2eb83c7af7ec9f037f29f76c5c8.
         source = bytes.fromhex("e32b40f964204039a4010036e4174aa9641406a9")
-        state, offset, gate = manager.MANAGER_GATE.resolve(source, arch="arm64")
+        state, offset, gate = manager.MANAGER_ELIGIBILITY_GATE.resolve(source, arch="arm64")
         self.assertEqual((state, offset, gate), ("unpatched", 4, manager.MANAGER_GATE_ARM64))
         patched = source[:offset] + gate.fix + source[offset + len(gate.fix):]
         self.assertEqual(patched, bytes.fromhex(
             "e32b40f92400805264000039e4174aa9641406a9"))
-        self.assertEqual(manager.MANAGER_GATE.resolve(patched, arch="arm64"),
+        self.assertEqual(manager.MANAGER_ELIGIBILITY_GATE.resolve(patched, arch="arm64"),
                          ("patched", 4, gate))
 
     def test_arm64_signatures_require_correct_registers(self):
@@ -315,7 +315,7 @@ class GateStateTests(unittest.TestCase):
             (manager.CLI_ELIGIBILITY_GATE,
              "821500b5800c00b402204039420c00379457ff97"
              "e0870ea9e28f0fa9e49710a9e69f11a9"),
-            (manager.MANAGER_GATE, "e32b40f965204039a4010036e4174aa9641406a9"),
+            (manager.MANAGER_ELIGIBILITY_GATE, "e32b40f965204039a4010036e4174aa9641406a9"),
         )
         for gate, hex_source in cases:
             with self.subTest(target=gate.desc), self.assertRaises(manager.SignatureNotFound):
@@ -365,15 +365,15 @@ class FuncGateTests(unittest.TestCase):
     FIXED = bytes.fromhex("00008052fd835ff8fe0742f8c0035fd6")
 
     def gate(self):
-        return manager.FuncGate(b".unifiedLoginEnabled", self.SEQ, self.FIXED,
+        return manager.FuncGate(b".syntheticFunction", self.SEQ, self.FIXED,
                                 b"\x00\x00\x80\x52", arch="arm64")
 
     def image(self):
         code = bytearray(0x60)
         code[0x40:0x50] = self.SEQ
         code[0x50:0x60] = self.SEQ          # same bytes outside the function
-        pcln = _go_pcln([b"google3/x/authclient.unifiedLoginEnabled",
-                         b"google3/x/Other"], [0x40, 0x50])
+        pcln = _go_pcln([b"google3/x/authclient.syntheticFunction", b"google3/x/Other"],
+                        [0x40, 0x50])
         return _go_image("arm64-elf", bytes(code) + pcln, len(code) + len(pcln))
 
     def test_only_the_named_function_is_searched(self):
@@ -394,7 +394,7 @@ class FuncGateTests(unittest.TestCase):
     def test_current_region_gate_recognizes_both_states(self):
         # CLI 1.5.30 macOS arm64 checkFreeTierEligibility, file offset 0x2993bc0,
         # SHA256 b24... (same build as the Manager gate). cbz x0 -> b success.
-        gate = manager.CLI_REGION_GATE_ARM64
+        gate = manager.REGION_GATE_ARM64
         code = bytearray(0x60)
         code[0x40:0x48] = bytes.fromhex("600000b403104 1a9".replace(" ", ""))
         pcln = _go_pcln([b"google3/x/authclient.checkFreeTierEligibility",
@@ -589,6 +589,20 @@ class ExtensionTests(unittest.TestCase):
                     self.assertEqual(manager.SPEC[target]["status"](path)[0], "unpatched")
                 with open(path, "rb") as f:
                     self.assertEqual(f.read(), original)
+
+    def test_restore_accepts_a_partially_patched_target(self):
+        image = bytearray(_go_binary("arm64-elf"))
+        state, offset, gate, match = manager.CLI_GATE.resolve_match(image, arch="arm64")
+        for write_off, fix in gate.writes(match, offset):
+            image[write_off:write_off + len(fix)] = fix
+        with (tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()),
+              mock.patch.object(manager.sys, "platform", "darwin")):
+            path = os.path.join(tmp, "agy")
+            _write(path, bytes(image))
+            _write(path + manager.BAK, _go_binary("arm64-elf"))
+            self.assertEqual(manager.run("restore", ["cli"], {"cli": path}), 0)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), _go_binary("arm64-elf"))
 
     def test_failed_second_gate_restores_first_gate_and_preserves_clean_backup(self):
         for first, second, gate in (("cli", "extension", manager.MANAGER_GATE_X64),
