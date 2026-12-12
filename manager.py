@@ -14,7 +14,7 @@ BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
 TARGETS = ("cli", "manager", "ide", "extension")
-MANAGER_VERSION = 4
+MANAGER_VERSION = 5
 
 # Utilities
 def _say(tag, msg): print(f"  [{tag}] {msg}")
@@ -117,17 +117,24 @@ def _binary_backup_matches(path, bak):
     except (LookupError, OSError, ValueError):
         return False
 
+def _gate_patched_anywhere(path, gate):
+    """True when any signature under this gate is already applied."""
+    children = getattr(gate, "gates", None)
+    if children:
+        return any(_gate_patched_anywhere(path, child) for child in children)
+    return gate_status(path, gate)[0] == "patched"
+
 def make_backup(path, binary=False):
     """Create or refresh a verified clean backup."""
     bak = path + BAK
     if os.path.exists(bak):
         if _files_equal(path, bak):
-            if not binary or not any(gate_status(bak, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE)):
+            if not binary or not any(_gate_patched_anywhere(bak, gate) for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE)):
                 return bak
             raise OSError("backup already contains a binary patch; restore a pristine original before applying another target")
         if binary and _binary_backup_matches(path, bak):
             return bak
-    if binary and any(gate_status(path, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE)):
+    if binary and any(_gate_patched_anywhere(path, gate) for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE)):
         raise OSError("cannot verify a pristine backup for the existing binary patch; restore the original before applying another target")
     if os.path.exists(bak):
         info(f"backup is stale (app updated) — refreshing {os.path.basename(path)}{BAK}")
@@ -730,6 +737,91 @@ class SignatureNotFound(LookupError):
 class SignatureAmbiguous(LookupError):
     pass
 
+
+class CombinedMatch:
+    """Child matches behind one composite gate."""
+    def __init__(self, matches):
+        self.matches = matches
+
+
+class CombinedGate:
+    """Apply independent gates to one target; optional children may be absent."""
+    def __init__(self, *gates, desc="", optional=()):
+        self.gates, self.desc = gates, desc
+        self.optional = frozenset(optional)
+        self.arch = getattr(gates[0], "arch", None) if len(gates) == 1 else None
+    def resolve_match(self, data, ranges=None, arch=None):
+        matches = []
+        for gate in self.gates:
+            try:
+                matches.append(gate.resolve_match(data, ranges, arch))
+            except SignatureNotFound:
+                if gate not in self.optional:
+                    raise
+                matches.append(("patched", 0, gate, CombinedMatch([])))
+        pending = [match for match in matches if match[0] == "unpatched"]
+        state = "unpatched" if pending else "patched"
+        return state, matches[-1][1], self, CombinedMatch(matches)
+    def resolve(self, data, ranges=None, arch=None):
+        kind, offset, _, _ = self.resolve_match(data, ranges, arch)
+        return kind, offset, self
+    def patch_bytes(self, match):
+        return b""
+    def writes(self, match, offset):
+        writes = []
+        for kind, found, gate, child in match.matches:
+            if kind == "unpatched":
+                writes.extend(gate.writes(child, found))
+        return tuple(writes)
+
+
+class FuncGate:
+    """Patch one fixed sequence inside a Go function located by symbol."""
+    def __init__(self, func, sig, patched, fix, desc="", arch=None):
+        self.func = func
+        self.sig, self.patched = re.compile(sig, re.S), re.compile(patched, re.S)
+        self.fix, self.desc, self.arch = fix, desc, arch
+    def _unique(self, pattern, data, start, end):
+        found = pattern.search(data, start, end)
+        if not found:
+            return None
+        if pattern.search(data, found.end(), end):
+            raise SignatureAmbiguous("gate structure is ambiguous")
+        return found
+    def find_match(self, data, ranges=None):
+        if not isinstance(data, (bytes, bytearray)):
+            data = bytes(data)
+        try:
+            text_off, start, end = _go_function_range(data, self.func)
+        except (ValueError, struct.error):
+            raise SignatureNotFound("no usable Go image") from None
+        original = self._unique(self.sig, data, text_off + start, text_off + end)
+        patched = self._unique(self.patched, data, text_off + start, text_off + end)
+        if original and patched:
+            raise SignatureAmbiguous("both patched and unpatched gate signatures are present")
+        if patched:
+            return "patched", patched.start(), patched
+        if original:
+            return "unpatched", original.start(), original
+        raise SignatureNotFound("gate signature not found (unsupported version?)")
+    def find(self, data, ranges=None):
+        kind, offset, _ = self.find_match(data, ranges)
+        return kind, offset
+    def patch_bytes(self, match):
+        return self.fix
+    def writes(self, match, offset):
+        return ((offset, self.fix),)
+    def resolve_match(self, data, ranges=None, arch=None):
+        if self.arch and arch and arch != self.arch:
+            raise SignatureNotFound("gate does not cover this architecture")
+        kind, offset, match = self.find_match(data, ranges)
+        return kind, offset, self, match
+    def resolve(self, data, ranges=None, arch=None):
+        if self.arch and arch and arch != self.arch:
+            raise SignatureNotFound("gate does not cover this architecture")
+        kind, offset, _ = self.find_match(data, ranges)
+        return kind, offset, self
+
 def _unique_match(pattern, data, ranges, label, accept=None):
     found = None
     for start, end in ranges:
@@ -992,7 +1084,23 @@ GO_CLI_GATE = MultiGate(GO_CLI_GATE_X64, GO_CLI_GATE_ARM64, desc="eligibility sc
 
 # Exact bytes stay first for already verified builds; the symbol locator covers
 # rebuilt ones. Both keep the unique-match rule and fail closed together.
-CLI_GATE = FallbackGate(CLI_GATE_BYTES, GO_CLI_GATE, desc="eligibility screen off")
+CLI_ELIGIBILITY_GATE = FallbackGate(CLI_GATE_BYTES, GO_CLI_GATE, desc="eligibility screen off")
+
+# Newer CLIs sign in through a unified flow that commits a consumer plan before
+# the token is stored; the plan commit runs authclient.checkFreeTierEligibility,
+# which rejects an account whose allowedTiers lack free-tier even when the server
+# reports a paid tier. The function returns nil x0 when the region check passes
+# and every caller tests `cbnz x0`, so return nil unconditionally:
+# `cbz x0,loop` -> `b success`. The eligibility gate above still covers the
+# older hasValidAuth branch that remains reachable.
+CLI_REGION_GATE_ARM64 = FuncGate(
+    b".checkFreeTierEligibility",
+    rb"\x60\x00\x00\xb4\x03\x10\x41\xa9",
+    rb"\x1c\x00\x00\x14\x03\x10\x41\xa9",
+    b"\x1c\x00\x00\x14", desc="region check off (arm64)", arch="arm64")
+
+CLI_GATE = CombinedGate(CLI_ELIGIBILITY_GATE, CLI_REGION_GATE_ARM64,
+                        optional=(CLI_REGION_GATE_ARM64,), desc="eligibility screen off")
 
 
 def cli_default_paths():
