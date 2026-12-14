@@ -14,7 +14,7 @@ BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
 TARGETS = ("cli", "manager", "ide", "extension")
-MANAGER_VERSION = 7
+MANAGER_VERSION = 8
 
 # Utilities
 def _say(tag, msg): print(f"  [{tag}] {msg}")
@@ -1089,17 +1089,29 @@ CLI_ELIGIBILITY_GATE = FallbackGate(CLI_GATE_BYTES, GO_CLI_GATE, desc="eligibili
 # Newer CLIs and the desktop backend run a plan check through
 # authclient.checkFreeTierEligibility, which rejects an account whose
 # allowedTiers lack free-tier even when the server reports a paid tier. The
-# function returns nil x0 when the region check passes and every caller tests
-# `cbnz x0`, so return nil unconditionally: `cbz x0,loop` -> `b success`. The
-# hasValidAuth gates above still cover the older branch that remains reachable.
+# function returns a nil error when the region check passes and every caller
+# tests the error word, so return nil unconditionally. The hasValidAuth gates
+# above still cover the older branch that remains reachable.
+#
+# x64: `test rax,rax ; je loop` -> `jmp success`; the je is skipped by a
+# 5-byte jmp to the "xor eax,eax ; leave ; ret" epilogue, which keeps the
+# frame teardown intact. Only the je displacement stays wild.
+REGION_GATE_X64 = FuncGate(
+    b".checkFreeTierEligibility",
+    rb"\x48\x85\xc0\x74[\x00-\x7f]\x48\x8b\x50\x10\x48\x8b\x70\x18\xeb",
+    rb"\xe9\x5d\x00\x00\x00\x48\x8b\x50\x10\x48\x8b\x70\x18\xeb",
+    b"\xe9\x5d\x00\x00\x00", desc="region check off (x64)", arch="x64")
+
 REGION_GATE_ARM64 = FuncGate(
     b".checkFreeTierEligibility",
     rb"\x60\x00\x00\xb4\x03\x10\x41\xa9",
     rb"\x1c\x00\x00\x14\x03\x10\x41\xa9",
     b"\x1c\x00\x00\x14", desc="region check off (arm64)", arch="arm64")
 
-CLI_GATE = CombinedGate(CLI_ELIGIBILITY_GATE, REGION_GATE_ARM64,
-                        optional=(REGION_GATE_ARM64,), desc="eligibility screen off")
+REGION_GATE = MultiGate(REGION_GATE_X64, REGION_GATE_ARM64, desc="region check off")
+
+CLI_GATE = CombinedGate(CLI_ELIGIBILITY_GATE, REGION_GATE,
+                        optional=(REGION_GATE,), desc="eligibility screen off")
 
 
 def cli_default_paths():
@@ -1123,8 +1135,8 @@ def cli_default_paths():
 def _manager_x64_context(data, match, start, end):
     # The preceding error check and the original auth check must skip to
     # the same destination; the token attachment must follow the gate.
-    # Both constraints identify PersonalAuthValidator.Validate among the
-    # many similar byte comparisons in the Go backend.
+    # Both constraints identify the 2.38 validator among the many similar
+    # byte comparisons in the Go backend.
     raw = match.group(0)
     rex = raw[0] == 0x41
     pos = match.start()
@@ -1164,16 +1176,30 @@ def _manager_x64_fix(match):
     return bytes((0xC6, 0x40 | reg, raw[2], 0x01, 0x90, 0x90))
 
 
-# Manager 2.38.0 / Extension 1.14.0 Windows x64: force hasValidAuth and attach the token.
+# Manager 2.40.0 Windows x64: the plan check builds an AuthResult and stores
+# hasValidAuth at [rax+8] only when the call before the branch returned no
+# error; otherwise it returns a bare error and the caller gets no result.
+#   call <build> ; test rbx,rbx ; je valid ; <build error> ; ret
+# The je becomes an unconditional jmp of the same length, so the result is
+# always created. The match is anchored from behind on the fixed "mov edi,1 ;
+# xor esi,esi ; nop ; call" preface because the same "test rbx,rbx ; je" pair
+# repeats at the earlier plan lookup; only the call displacement stays wild.
+MANAGER_GATE_X64 = Gate(
+    rb"(?<=\xbf\x01\x00\x00\x00\x31\xf6\x66\x90\xe8....\x48\x85\xdb)\x74",
+    rb"(?<=\xbf\x01\x00\x00\x00\x31\xf6\x66\x90\xe8....\x48\x85\xdb)\xeb",
+    b"\xeb", desc="hasValidAuth=true (x64)", arch="x64")
+
+# Extension 1.14.0 on Windows x64 (older backend shape): force hasValidAuth
+# and attach the token.
 # cmp byte[<reg>+<auth offset>],0 ; je ; mov rdx,[rsp+<disp>] ; mov [rax+<field>],rdx
-# The register, auth field, stack displacement, and token field vary between builds;
-# the context checks the shared failure branch and the token attachment,
-# and the replacement preserves the matched register and auth field offset.
-MANAGER_GATE_X64 = Gate(rb"(?:\x41)?\x80[\x78-\x7f].\x00\x74.",
-                        rb"(?:\x41)?\xc6[\x40-\x4f].\x01\x90\x90",
-                        b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true",
-                        arch="x64", accept=_manager_x64_context,
-                        fix_fn=_manager_x64_fix)
+# The register, auth field, stack displacement, and token field vary between
+# builds; the context checks the shared failure branch and the token
+# attachment, and the replacement preserves the matched register and offset.
+EXTENSION_GATE_X64 = Gate(rb"(?:\x41)?\x80[\x78-\x7f].\x00\x74.",
+                          rb"(?:\x41)?\xc6[\x40-\x4f].\x01\x90\x90",
+                          b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true",
+                          arch="x64", accept=_manager_x64_context,
+                          fix_fn=_manager_x64_fix)
 
 # Manager 2.40.0 macOS arm64: verified against the shipped language_server.
 # Force hasValidAuth and keep the token attachment that follows the branch.
@@ -1189,12 +1215,12 @@ MANAGER_GATE_ARM64 = Gate(rb"\xe3\x2b\x40\xf9\x64\x20\x40\x39\xa4[\x00-\xff][\x0
                           desc="hasValidAuth=true (arm64)", arch="arm64")
 
 MANAGER_ELIGIBILITY_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
-MANAGER_GATE = CombinedGate(MANAGER_ELIGIBILITY_GATE, REGION_GATE_ARM64,
-                            optional=(REGION_GATE_ARM64,), desc="hasValidAuth=true")
+MANAGER_GATE = CombinedGate(MANAGER_ELIGIBILITY_GATE, REGION_GATE,
+                            optional=(REGION_GATE,), desc="hasValidAuth=true")
 
-# Extension reuses the verified Manager x64 gate.
+# Extension reuses the older verified x64 auth gate.
 # ARM64 extension builds require their own verification before enabling them.
-EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, desc="hub hasValidAuth=true")
+EXTENSION_GATE = MultiGate(EXTENSION_GATE_X64, desc="hub hasValidAuth=true")
 
 def extension_default_paths():
     return _dedup_newest([os.path.join(os.path.expanduser("~"), ".gemini", "bin", _bin("agy"))])

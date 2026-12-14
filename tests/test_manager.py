@@ -226,10 +226,11 @@ class GateStateTests(unittest.TestCase):
             (manager.CLI_ELIGIBILITY_GATE, manager.CLI_GATE_ARM64, 8,
              "811500b5800c00b402204039420c00379457ff97"
              "e0870ea9e28f0fa9e49710a9e69f11a9"),
-            # Manager 2.38.0 Windows x64, offset 0x33865f4, SHA256
-            # 4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4.
-            (manager.MANAGER_ELIGIBILITY_GATE, manager.MANAGER_GATE_X64, 0,
-             "80780800743e488b54247848895060"),
+            # Manager 2.40.0 Windows x64, file offset 0x23bf408 (0x74), SHA256
+            # 9120f81fc34ad378eabe75d378384c25397c9d8c1a58cc0de1538afad9e49489;
+            # the match starts behind the branch on the call preface.
+            (manager.MANAGER_ELIGIBILITY_GATE, manager.MANAGER_GATE_X64, 17,
+             "bf0100000031f66690e85b67faff4885db74"),
             # Manager 2.40.0 macOS arm64, offset 0x1dbf5a8 (file 0x1dbf5ac for the
             # ldrb), SHA256 of the shipped language_server
             # b24bcf18cf32821ab1ceff18f9c7bd3f5298f2eb83c7af7ec9f037f29f76c5c8.
@@ -238,7 +239,7 @@ class GateStateTests(unittest.TestCase):
             # Extension 1.14.0 / agy 1.5.25 Windows x64, offset 0x2748ed4, SHA256
             # c6b97f2ed1745ebca73357ef7299e16f65f03dc36e60a7e1a6c26121e0d6e954.
             # High-register (REX.B) auth check: the match starts after the test/jne.
-            (manager.EXTENSION_GATE, manager.MANAGER_GATE_X64, 5,
+            (manager.EXTENSION_GATE, manager.EXTENSION_GATE_X64, 5,
              "4885db750f41807808007408488b54247848895060"),
         )
         for multi, gate, offset, hex_source in fixtures:
@@ -265,38 +266,25 @@ class GateStateTests(unittest.TestCase):
                          ("patched", 8, gate))
 
     def test_current_manager_x64_signature_and_patch(self):
-        # Windows 2.38.0 PE x64, validator at file offset 0x33865ef.
-        source = bytes.fromhex(
-            "4885db754480780800743e488b54247848895060488b942480000000"
-            "48895068833d3a02a709007507488b742470eb15488b5058e8b810"
-            "d1fc488b7424704989334989530848897058c9c3488d05779da007"
-            "e85ad8c9fc31db31c9c9c3488944")
-        for displacement in (0x70, 0x78):
-            with self.subTest(displacement=displacement):
+        # Manager 2.40.0 Windows x64 PE, file offset 0x23bf408 for the je that
+        # follows the verified "mov edi,1 ; xor esi,esi ; nop ; call" preface.
+        source = bytes.fromhex("bf0100000031f66690e85b67faff4885db747d")
+        state, offset, gate = manager.MANAGER_ELIGIBILITY_GATE.resolve(source, arch="x64")
+        self.assertEqual((state, offset, gate), ("unpatched", 17, manager.MANAGER_GATE_X64))
+        patched = source[:offset] + gate.fix + source[offset + len(gate.fix):]
+        self.assertTrue(patched.endswith(b"\xeb\x7d"))
+        self.assertEqual(manager.MANAGER_ELIGIBILITY_GATE.resolve(patched, arch="x64"),
+                         ("patched", offset, gate))
+        for variable in (10, 13):
+            with self.subTest(variable=variable):
                 binary = bytearray(source)
-                binary[15] = displacement
-                state, offset, gate = manager.MANAGER_ELIGIBILITY_GATE.resolve(binary, arch="x64")
-                self.assertEqual((state, offset, gate), ("unpatched", 5, manager.MANAGER_GATE_X64))
-                binary[offset:offset + len(gate.fix)] = gate.fix
+                binary[variable] ^= 1
                 self.assertEqual(manager.MANAGER_ELIGIBILITY_GATE.resolve(binary, arch="x64"),
-                                 ("patched", offset, gate))
-        for auth_offset in (0x08, 0x10):
-            with self.subTest(auth_offset=auth_offset):
-                binary = bytearray(source)
-                binary[7] = auth_offset
-                state, offset, gate, match = manager.MANAGER_ELIGIBILITY_GATE.resolve_match(
-                    binary, arch="x64")
-                self.assertEqual((state, offset, gate),
-                                 ("unpatched", 5, manager.MANAGER_GATE_X64))
-                fix = gate.patch_bytes(match)
-                self.assertEqual(fix, bytes((0xC6, 0x40, auth_offset, 0x01, 0x90, 0x90)))
-                binary[offset:offset + len(fix)] = fix
-                self.assertEqual(manager.MANAGER_ELIGIBILITY_GATE.resolve(binary, arch="x64"),
-                                 ("patched", offset, gate))
-        wrong_branch = bytearray(source)
-        wrong_branch[10] += 1
+                                 ("unpatched", offset, gate))
+        # The same "test rbx,rbx ; je" pair before the preface must not match.
+        shorter = source[5:]
         with self.assertRaises(manager.SignatureNotFound):
-            manager.MANAGER_ELIGIBILITY_GATE.resolve(wrong_branch, arch="x64")
+            manager.MANAGER_ELIGIBILITY_GATE.resolve(shorter, arch="x64")
 
     def test_current_manager_arm64_signature_and_patch(self):
         # Manager 2.40.0 macOS Mach-O arm64, file offset 0x1dbf5a8, SHA256
@@ -579,7 +567,7 @@ class ExtensionTests(unittest.TestCase):
                 self.assertEqual(manager.main(["patch", *order, *args]), 0)
                 for target in order:
                     self.assertEqual(manager.SPEC[target]["status"](path)[0], "patched")
-                self.assertEqual(manager.gate_status(path, manager.MANAGER_GATE)[0], "patched")
+                self.assertEqual(manager.gate_status(path, manager.EXTENSION_GATE)[0], "patched")
                 self.assertEqual(manager.main(["status", "extension", *args]), 0)
                 self.assertEqual(manager.main(["patch", "extension", *args]), 0)
                 with open(path + manager.BAK, "rb") as f:
@@ -605,7 +593,7 @@ class ExtensionTests(unittest.TestCase):
                 self.assertEqual(f.read(), _go_binary("arm64-elf"))
 
     def test_failed_second_gate_restores_first_gate_and_preserves_clean_backup(self):
-        for first, second, gate in (("cli", "extension", manager.MANAGER_GATE_X64),
+        for first, second, gate in (("cli", "extension", manager.EXTENSION_GATE_X64),
                                     ("extension", "cli", manager.CLI_GATE_X64)):
             with (self.subTest(first=first), tempfile.TemporaryDirectory() as tmp,
                   contextlib.redirect_stdout(io.StringIO())):
